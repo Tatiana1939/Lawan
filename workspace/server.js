@@ -2,7 +2,7 @@ const express = require('express');
 const { join } = require('node:path');
 const { Pool, bootstrap } = require('./db');
 const { createApi } = require('./api');
-const { localAdapters, scanDeadlines, syncConnectedCalendars } = require('./integrations');
+const { createAdapters, scanDeadlines, syncConnectedCalendars } = require('./integrations');
 
 async function start() {
     if (!process.env.DATABASE_URL) throw new Error('Задайте DATABASE_URL для подключения к PostgreSQL.');
@@ -12,7 +12,7 @@ async function start() {
     });
     try {
         await bootstrap(pool);
-        const adapters = localAdapters(pool);
+        const adapters = createAdapters();
         const app = express();
         app.disable('x-powered-by');
         app.use((req,res,next) => {
@@ -28,7 +28,16 @@ async function start() {
             const listener=app.listen(port,host,()=>resolve(listener));
             listener.once('error',reject);
         });
-        const tick=()=>scanDeadlines(pool,adapters).catch(error=>console.error('Проверка сроков:',error.message));
+        let scanning=false;
+        const tick=async()=>{
+            if(scanning) return;
+            scanning=true;
+            try {
+                await scanDeadlines(pool,adapters);
+                if(adapters.drive?.flush) await adapters.drive.flush(pool);
+            } catch(error) { console.error('Фоновая обработка:',error.message); }
+            finally { scanning=false; }
+        };
         let syncing=false;
         const sync=async()=>{
             if(syncing) return;

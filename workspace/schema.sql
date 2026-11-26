@@ -112,3 +112,47 @@ CREATE TABLE IF NOT EXISTS calendar_stub_event (
   remote_id text, payload jsonb NOT NULL, revision integer NOT NULL DEFAULT 1,
   PRIMARY KEY(connection_id,remote_id)
 );
+CREATE TABLE IF NOT EXISTS task_dependency (
+  task_id integer NOT NULL REFERENCES task ON DELETE CASCADE,
+  depends_on integer NOT NULL REFERENCES task ON DELETE CASCADE,
+  PRIMARY KEY (task_id, depends_on), CHECK (task_id<>depends_on)
+);
+CREATE TABLE IF NOT EXISTS notification_preference (
+  staff_id integer PRIMARY KEY REFERENCES staff,
+  email boolean NOT NULL DEFAULT false,
+  push boolean NOT NULL DEFAULT false
+);
+ALTER TABLE calendar_event ADD COLUMN IF NOT EXISTS created_by integer REFERENCES staff;
+CREATE TABLE IF NOT EXISTS document_version (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  document_id integer NOT NULL REFERENCES document ON DELETE CASCADE,
+  sequence integer NOT NULL, content bytea NOT NULL, name text NOT NULL,
+  uploaded_by integer REFERENCES staff, uploaded_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(document_id,sequence)
+);
+INSERT INTO document_version(document_id,sequence,content,name,uploaded_at)
+SELECT id,1,content,name,uploaded_at FROM document ON CONFLICT(document_id,sequence) DO NOTHING;
+CREATE TABLE IF NOT EXISTS document_task_link (
+  document_id integer REFERENCES document ON DELETE CASCADE, task_id integer REFERENCES task ON DELETE CASCADE,
+  PRIMARY KEY(document_id,task_id)
+);
+INSERT INTO document_task_link SELECT id,task_id FROM document WHERE task_id IS NOT NULL ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS drive_stub_copy (
+  document_version_id bigint PRIMARY KEY REFERENCES document_version ON DELETE CASCADE,
+  mirrored_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE folder ADD COLUMN IF NOT EXISTS drive_enabled boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS drive_job (
+  version_id bigint PRIMARY KEY REFERENCES document_version ON DELETE CASCADE,
+  provider_id text UNIQUE, lease_until timestamptz, completed_at timestamptz,
+  last_error text, attempts integer NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS push_subscription (
+  staff_id integer PRIMARY KEY REFERENCES staff,
+  payload jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_retry (
+  notification_id integer REFERENCES notification ON DELETE CASCADE,
+  channel text, attempts integer NOT NULL DEFAULT 0, available_at timestamptz NOT NULL,
+  PRIMARY KEY(notification_id,channel)
+);

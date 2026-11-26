@@ -1,6 +1,7 @@
 const express = require('express');
 const { randomBytes, createHash } = require('node:crypto');
-const { verify, transaction } = require('./db');
+const { hash, verify, transaction } = require('./db');
+const { publicPushEndpoint }=require('./live-adapters');
 const { installCalendarRoutes }=require('./calendar-routes');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -100,6 +101,20 @@ function createApi(pool, adapters) {
     });
     add('get','/me',(req,res)=>res.json({...req.user, integrations:Object.fromEntries(Object.entries(adapters).map(([key,value])=>[key,value?(value.mode||'stub'):'off']))}));
     add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills FROM staff ORDER BY name'));
+    add('post','/staff',async(req,res)=>{
+        if(req.user.role!=='admin') fail(403,'Добавлять сотрудников может администратор.');
+        const {role}=req.body;
+        const email=field(req.body.email).toLowerCase();
+        if(!['admin','lead','lawyer','assistant'].includes(role) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+            fail(400,'Проверьте почту и роль.');
+        const password=field(req.body.password,256);
+        if(password.length<12) fail(400,'Пароль должен содержать не менее 12 символов.');
+        const skills=String(req.body.skills||'').split(',').map(value=>value.trim()).filter(Boolean).slice(0,20);
+        const row=await one(pool,`INSERT INTO staff(email,name,password,role,skills) VALUES($1,$2,$3,$4,$5)
+            ON CONFLICT(email) DO NOTHING RETURNING id,name,role`,[email,field(req.body.name),hash(password),role,skills]);
+        if(!row) fail(409,'Пользователь с такой почтой уже существует.');
+        res.status(201).json(row);
+    });
     add('get','/clients',(req,res)=>list(res,`SELECT c.* FROM client c WHERE $2 OR EXISTS (
         SELECT 1 FROM matter m WHERE m.client_id=c.id AND ${scope('m',1)}) ORDER BY c.name`,
     [req.user.id,['lead','admin'].includes(req.user.role)]));
@@ -163,6 +178,56 @@ function createApi(pool, adapters) {
         });
         res.json(row);
     });
+    add('post','/tasks/:id/auto-assign',async(req,res)=>{
+        const row=await transaction(pool,async db=>{
+            const current=await task(db,req.params.id,req.user,true);
+            const m=await matter(db,current.matter_id,req.user);
+            if(!manager(req.user,m)) fail(403,'Назначение доступно руководителю.');
+            if(current.version!==req.body.version) fail(409,'Задача обновилась. Обновите страницу.');
+            if(current.status==='done') fail(400,'Завершённая задача не назначается.');
+            const candidate=await one(db,`SELECT s.id,s.name,
+                (SELECT count(*) FROM unnest(s.skills) skill WHERE skill<>'' AND
+                    strpos(lower($2||' '||$3),lower(skill))>0)::int AS matches,
+                (SELECT count(*) FROM task t WHERE t.owner_id=s.id AND t.status<>'done' AND t.id<>$4)::int AS workload
+                FROM staff s JOIN matter_member mm ON mm.staff_id=s.id
+                WHERE mm.matter_id=$1 AND s.role='lawyer' ORDER BY matches DESC,workload,s.id LIMIT 1`,
+                [m.id,m.title,m.description+' '+current.title,current.id]);
+            if(!candidate) fail(400,'В команде дела нет доступных юристов.');
+            if(candidate.matches===0) fail(409,'Нет совпадений по опыту. Выберите исполнителя вручную.');
+            if(candidate.id===current.owner_id) return {task:current,candidate};
+            const next=await one(db,`UPDATE task SET owner_id=$2,version=version+1,schedule_revision=schedule_revision+1
+                WHERE id=$1 RETURNING *`,[current.id,candidate.id]);
+            await record(db,req.user,{...next,assignment_rule:'experience_and_workload',candidate});
+            await assigned(db,next);
+            return {task:next,candidate};
+        });
+        res.json(row);
+    });
+    add('get','/tasks/:id/dependencies',async(req,res)=>{
+        const t=await task(pool,req.params.id,req.user);
+        await list(res,`SELECT p.id,p.title,p.status FROM task_dependency d JOIN task p ON p.id=d.depends_on
+            WHERE d.task_id=$1 ORDER BY p.id`,[t.id]);
+    });
+    for(const method of ['put','delete']) add(method,'/tasks/:id/dependencies/:dependency',async(req,res)=>{
+        await transaction(pool,async db=>{
+            const current=await task(db,req.params.id,req.user);
+            if(!manager(req.user,current) && current.owner_id!==req.user.id) fail(403,'Нет доступа к изменению задачи.');
+            const prerequisite=await task(db,req.params.dependency,req.user);
+            if(current.matter_id!==prerequisite.matter_id || current.id===prerequisite.id)
+                fail(400,'Выберите другую задачу из этого дела.');
+            await db.query('SELECT id FROM matter WHERE id=$1 FOR UPDATE',[current.matter_id]);
+            if(method==='delete') {
+                await db.query('DELETE FROM task_dependency WHERE task_id=$1 AND depends_on=$2',[current.id,prerequisite.id]);
+                return;
+            }
+            if(await one(db,`WITH RECURSIVE chain(id) AS (
+                SELECT $1::int UNION SELECT d.depends_on FROM task_dependency d JOIN chain c ON c.id=d.task_id
+            ) SELECT id FROM chain WHERE id=$2`,[prerequisite.id,current.id]))
+                fail(409,'Эта зависимость образует цикл.');
+            await db.query('INSERT INTO task_dependency VALUES($1,$2) ON CONFLICT DO NOTHING',[current.id,prerequisite.id]);
+        });
+        res.sendStatus(204);
+    });
     add('get','/tasks/:id/activity',async(req,res)=>{
         const row=await task(pool,req.params.id,req.user);
         await list(res,`SELECT a.created_at,a.snapshot,s.name FROM task_activity a JOIN staff s ON s.id=a.actor_id
@@ -178,14 +243,14 @@ function createApi(pool, adapters) {
         WHERE ${scope('m',1)} ORDER BY e.starts_at`,[req.user.id]));
     add('post','/events',async(req,res)=>{
         await matter(pool,req.body.matterId,req.user);
-        res.status(201).json(await one(pool,'INSERT INTO calendar_event(matter_id,title,starts_at,ends_at) VALUES($1,$2,$3,$4) RETURNING *',
-            [req.body.matterId,field(req.body.title),req.body.startsAt,req.body.endsAt]));
+        res.status(201).json(await one(pool,'INSERT INTO calendar_event(matter_id,title,starts_at,ends_at,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *',
+            [req.body.matterId,field(req.body.title),req.body.startsAt,req.body.endsAt,req.user.id]));
     });
     for (const method of ['patch','delete']) add(method,'/events/:id',async(req,res)=>{
         const row=await one(pool,'SELECT * FROM calendar_event WHERE id=$1',[req.params.id]);
         if(!row) fail(404,'Событие недоступно.');
         const m=await matter(pool,row.matter_id,req.user);
-        if(!manager(req.user,m)) fail(403,'Изменение события доступно руководителю.');
+        if(!manager(req.user,m) && row.created_by!==req.user.id) fail(403,'Изменить событие может автор или руководитель.');
         if(method==='delete') {
             await pool.query('DELETE FROM calendar_event WHERE id=$1',[row.id]);
             return res.sendStatus(204);
@@ -246,22 +311,86 @@ function createApi(pool, adapters) {
         const m=await matter(pool,req.body.matterId,req.user);
         res.status(201).json(await one(pool,'INSERT INTO folder(matter_id,name) VALUES($1,$2) RETURNING *',[m.id,field(req.body.name)]));
     });
+    add('patch','/folders/:id/drive',async(req,res)=>{
+        if(adapters.drive?.mode!=='live') fail(503,'Google Drive работает в локальном режиме.');
+        const folder=await one(pool,'SELECT * FROM folder WHERE id=$1',[req.params.id]);
+        if(!folder) fail(404,'Папка недоступна.');
+        const m=await matter(pool,folder.matter_id,req.user);
+        if(!manager(req.user,m)) fail(403,'Настройка доступна руководителю.');
+        if(typeof req.body.enabled!=='boolean') fail(400,'Укажите состояние синхронизации.');
+        await transaction(pool,async db=>{
+            await db.query('UPDATE folder SET drive_enabled=$2 WHERE id=$1',[folder.id,req.body.enabled]);
+            if(!req.body.enabled) await db.query(`DELETE FROM drive_job j USING document_version v,document d WHERE
+                j.version_id=v.id AND v.document_id=d.id AND d.folder_id=$1 AND j.completed_at IS NULL
+                AND (j.lease_until IS NULL OR j.lease_until<now())`,[folder.id]);
+        });
+        res.sendStatus(204);
+    });
+    async function document(db,id,user) {
+        const row=await one(db,`SELECT d.*,m.lead_id FROM document d JOIN matter m ON m.id=d.matter_id
+            WHERE d.id=$1 AND ${scope('m',2)}`,[id,user.id]);
+        if(!row) fail(404,'Документ недоступен.');
+        return row;
+    }
+    function documentUpload(body) {
+        const name=field(body.name,240);
+        if(/[\\/\x00-\x1f]/.test(name)) fail(400,'Недопустимое имя файла.');
+        if(typeof body.content!=='string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.content)) fail(400,'Файл отсутствует.');
+        const content=Buffer.from(body.content,'base64');
+        if(!content.length || content.length>5*1024*1024) fail(400,'Размер файла должен быть от 1 байта до 5 МБ.');
+        return {name,content};
+    }
+    async function appendVersion(db,docId,name,content,actor) {
+        const row=await one(db,`INSERT INTO document_version(document_id,sequence,content,name,uploaded_by)
+            SELECT $1,COALESCE(max(sequence),0)+1,$2,$3,$4 FROM document_version WHERE document_id=$1
+            RETURNING id,sequence,name,uploaded_at`,[docId,content,name,actor.id]);
+        if(adapters.drive) await adapters.drive.mirror(db,row.id);
+        return row;
+    }
     add('get','/documents',(req,res)=>list(res,`SELECT d.id,d.name,d.matter_id,d.folder_id,d.task_id,d.uploaded_at,
-        octet_length(d.content) AS size,m.title AS matter_title,m.client_id
+        octet_length(d.content) AS size,m.title AS matter_title,m.client_id,
+        ARRAY(SELECT l.task_id FROM document_task_link l WHERE l.document_id=d.id ORDER BY l.task_id) AS task_ids
         FROM document d JOIN matter m ON m.id=d.matter_id WHERE ${scope('m',1)} ORDER BY d.id DESC`,[req.user.id]));
     add('post','/documents',async(req,res)=>{
         const m=await matter(pool,req.body.matterId,req.user);
-        const name=field(req.body.name,240);
-        if(/[\\/\x00-\x1f]/.test(name)) fail(400,'Недопустимое имя файла.');
-        if(typeof req.body.content!=='string') fail(400,'Файл отсутствует.');
-        const content=Buffer.from(req.body.content,'base64');
-        if(!content.length || content.length>5*1024*1024) fail(400,'Размер файла должен быть от 1 байта до 5 МБ.');
+        const {name,content}=documentUpload(req.body);
         if(req.body.folderId && !await one(pool,'SELECT id FROM folder WHERE id=$1 AND matter_id=$2',[req.body.folderId,m.id])) fail(400,'Папка относится к другому делу.');
         if(req.body.taskId && !await one(pool,'SELECT id FROM task WHERE id=$1 AND matter_id=$2',[req.body.taskId,m.id])) fail(400,'Задача относится к другому делу.');
-        const row=await one(pool,'INSERT INTO document(matter_id,folder_id,task_id,name,content) VALUES($1,$2,$3,$4,$5) RETURNING id,name',
-            [m.id,req.body.folderId || null,req.body.taskId || null,name,content]);
-        if(adapters.drive) await adapters.drive.mirror(row.id);
+        const row=await transaction(pool,async db=>{
+            const doc=await one(db,'INSERT INTO document(matter_id,folder_id,task_id,name,content) VALUES($1,$2,$3,$4,$5) RETURNING id,name',
+                [m.id,req.body.folderId || null,req.body.taskId || null,name,content]);
+            if(req.body.taskId) await db.query('INSERT INTO document_task_link VALUES($1,$2)',[doc.id,req.body.taskId]);
+            await appendVersion(db,doc.id,name,content,req.user);
+            return doc;
+        });
         res.status(201).json(row);
+    });
+    add('get','/documents/:id/versions',async(req,res)=>{
+        const doc=await document(pool,req.params.id,req.user);
+        await list(res,`SELECT v.id,v.sequence,v.name,v.uploaded_at,s.name AS actor FROM document_version v
+            LEFT JOIN staff s ON s.id=v.uploaded_by WHERE v.document_id=$1 ORDER BY sequence DESC`,[doc.id]);
+    });
+    add('post','/documents/:id/versions',async(req,res)=>{
+        const {name,content}=documentUpload(req.body);
+        const row=await transaction(pool,async db=>{
+            const doc=await document(db,req.params.id,req.user);
+            await db.query('UPDATE document SET name=$2,content=$3 WHERE id=$1',[doc.id,name,content]);
+            return appendVersion(db,doc.id,name,content,req.user);
+        });
+        res.status(201).json(row);
+    });
+    add('get','/documents/:id/versions/:version/content',async(req,res)=>{
+        const doc=await document(pool,req.params.id,req.user);
+        const row=await one(pool,'SELECT name,content FROM document_version WHERE document_id=$1 AND id=$2',[doc.id,req.params.version]);
+        if(!row) fail(404,'Версия недоступна.');
+        res.attachment(row.name).type('application/octet-stream').send(row.content);
+    });
+    add('put','/documents/:id/task-links/:taskId',async(req,res)=>{
+        const doc=await document(pool,req.params.id,req.user);
+        const linked=await task(pool,req.params.taskId,req.user);
+        if(doc.matter_id!==linked.matter_id) fail(400,'Задача относится к другому делу.');
+        await pool.query('INSERT INTO document_task_link VALUES($1,$2) ON CONFLICT DO NOTHING',[doc.id,linked.id]);
+        res.sendStatus(204);
     });
     add('get','/documents/:id/content',async(req,res)=>{
         const row=await one(pool,`SELECT d.name,d.content FROM document d JOIN matter m ON m.id=d.matter_id
@@ -279,7 +408,12 @@ function createApi(pool, adapters) {
         if(req.user.role==='assistant') fail(403,'Недостаточно прав для формирования отчёта.');
         const kind=req.body.kind;
         if(!['brief','report','tasks'].includes(kind)) fail(400,'Неизвестный вид результата.');
-        const {rows}=await pool.query('SELECT id,title,status FROM task WHERE matter_id=$1 ORDER BY id',[m.id]);
+        const {rows}=await pool.query(`SELECT t.id,t.title,t.status,s.name AS owner,a.completed_at,a.completed_by
+            FROM task t JOIN staff s ON s.id=t.owner_id LEFT JOIN LATERAL (
+                SELECT x.created_at AS completed_at,u.name AS completed_by
+                FROM task_activity x JOIN staff u ON u.id=x.actor_id
+                WHERE x.task_id=t.id AND x.snapshot->>'status'='done' ORDER BY x.id LIMIT 1
+            ) a ON t.status='done' WHERE t.matter_id=$1 ORDER BY t.id`,[m.id]);
         const output=await adapters.ai.generate(kind,m,rows);
         res.status(201).json(await one(pool,'INSERT INTO ai_artifact(matter_id,staff_id,kind,output) VALUES($1,$2,$3,$4) RETURNING *',
             [m.id,req.user.id,kind,JSON.stringify(output)]));
@@ -296,6 +430,32 @@ function createApi(pool, adapters) {
             return created;
         });
         res.json(row);
+    });
+    add('get','/push/config',(req,res)=>res.json({publicKey:adapters.push?.publicKey || null}));
+    add('put','/push/subscription',async(req,res)=>{
+        if(!adapters.push?.publicKey) fail(503,'Внешние push-уведомления отключены.');
+        const {endpoint,keys}=req.body;
+        if(typeof endpoint!=='string' || endpoint.length>2000 || !publicPushEndpoint(endpoint) ||
+           !/^[A-Za-z0-9_-]{80,100}={0,2}$/.test(keys?.p256dh||'') || !/^[A-Za-z0-9_-]{20,25}={0,2}$/.test(keys?.auth||''))
+            fail(400,'Некорректная подписка.');
+        await pool.query(`INSERT INTO push_subscription VALUES($1,$2)
+            ON CONFLICT(staff_id) DO UPDATE SET payload=EXCLUDED.payload`,[req.user.id,JSON.stringify({endpoint,keys})]);
+        res.sendStatus(204);
+    });
+    add('delete','/push/subscription',async(req,res)=>{
+        await pool.query('DELETE FROM push_subscription WHERE staff_id=$1',[req.user.id]);
+        res.sendStatus(204);
+    });
+    add('get','/notification-preferences',async(req,res)=>{
+        res.json(await one(pool,'SELECT email,push FROM notification_preference WHERE staff_id=$1',[req.user.id])
+            || {email:false,push:false});
+    });
+    add('put','/notification-preferences',async(req,res)=>{
+        const {email,push}=req.body;
+        if(typeof email!=='boolean' || typeof push!=='boolean') fail(400,'Некорректные настройки уведомлений.');
+        await pool.query(`INSERT INTO notification_preference VALUES($1,$2,$3)
+            ON CONFLICT(staff_id) DO UPDATE SET email=EXCLUDED.email,push=EXCLUDED.push`,[req.user.id,email,push]);
+        res.sendStatus(204);
     });
     add('get','/notifications',(req,res)=>list(res,`SELECT n.*,t.title FROM notification n JOIN task t ON t.id=n.task_id
         JOIN matter m ON m.id=t.matter_id WHERE n.staff_id=$1 AND ${scope('m',1)}

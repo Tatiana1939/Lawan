@@ -172,8 +172,10 @@ async function syncCalendar(pool,provider,connectionId,staffId,resolutions={}) {
                 continue;
             }
             const next=choice==='local' ? local : choice==='remote' ? remoteValue : merged || (changedLocally ? local : remoteValue);
+            let remoteId=link.remote_id;
+            if(next && !remoteValue && base) remoteId=id();
             if(!equal(next,remoteValue)) {
-                await provider.write(db,conn,link.remote_id,next,remote?.status==='cancelled'?null:remote,access);
+                await provider.write(db,conn,remoteId,next,remote?.status==='cancelled'?null:remote,access);
             }
             if(!next) {
                 if(localRow) await db.query('DELETE FROM calendar_event WHERE id=$1',[localRow.id]);
@@ -188,8 +190,8 @@ async function syncCalendar(pool,provider,connectionId,staffId,resolutions={}) {
             } else if(!equal(next,local)) {
                 await db.query('UPDATE calendar_event SET title=$2,starts_at=$3,ends_at=$4 WHERE id=$1',[eventId,next.title,next.startsAt,next.endsAt]);
             }
-            await db.query('UPDATE calendar_link SET snapshot=$3,event_id=$4,conflict=false WHERE connection_id=$1 AND remote_id=$2',
-                [conn.id,link.remote_id,JSON.stringify(next),eventId]);
+            await db.query('UPDATE calendar_link SET snapshot=$3,event_id=$4,conflict=false,remote_id=$5 WHERE connection_id=$1 AND remote_id=$2',
+                [conn.id,link.remote_id,JSON.stringify(next),eventId,remoteId]);
         }
         for(const remote of remoteItems.values()) {
             const value=remote.status!=='cancelled' && fromRemote(remote);

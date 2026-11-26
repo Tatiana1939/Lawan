@@ -31,7 +31,15 @@ async function bootstrap(pool) {
     await transaction(pool, async db => {
         await db.query('SELECT pg_advisory_xact_lock(2098123)');
         await db.query(readFileSync(join(__dirname, 'schema.sql'), 'utf8'));
-        if (process.env.LAWAN_DEMO !== 'true') return;
+        if (process.env.LAWAN_DEMO !== 'true') {
+            const {LAWAN_ADMIN_EMAIL:email,LAWAN_ADMIN_PASSWORD:password}=process.env;
+            if(!email && !password) return;
+            if(!email || !password || password.length<12) throw new Error('Для первого администратора задайте почту и пароль от 12 символов.');
+            await db.query(`INSERT INTO staff(email,name,password,role)
+                SELECT $1,'Администратор Lawan',$2,'admin' WHERE NOT EXISTS (SELECT 1 FROM staff)`,
+            [email.toLowerCase(),hash(password)]);
+            return;
+        }
         const staff = [
             ['admin', 'Мария Волкова', []],
             ['lead', 'Анна Орлова', ['арбитраж']],

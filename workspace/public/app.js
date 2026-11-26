@@ -95,14 +95,14 @@ function taskCard(task) {
 }
 function taskPage() {
     const mine=state.tasks.filter(t=>t.owner_id===state.user.id);
-    const all=state.taskTab==='mine'?mine:state.tasks;
+    const all=(state.taskTab==='mine'?mine:state.tasks).filter(t=>!state.boardMatterId||t.matter_id===state.boardMatterId);
     const overdue=all.filter(t=>t.due_on&&t.due_on<iso(new Date())&&t.status!=='done').length;
     const stats=Object.entries({'Открытые задачи':all.filter(t=>t.status!=='done').length,'В работе':all.filter(t=>t.status==='doing').length,
         'Просрочено':overdue,'Завершено':all.filter(t=>t.status==='done').length});
     return section('ПЛАНИРОВАНИЕ','Задачи','Контролируйте сроки и распределяйте работу по делам.',btn('+ Новая задача','new-task',true))+
         '<div class="stats">'+stats.map(([name,count],i)=>'<div><span>'+name+'</span><strong class="'+(i===2&&count?'overdue':'')+'">'+count+'</strong></div>').join('')+'</div>'+
-        '<div class="toolbar"><div class="segments">'+btn('Все задачи','all')+btn('Мои задачи','mine')+'</div><div class="segments">'+
-        btn('Доска','board')+btn('Гант','gantt')+'<a class="secondary" href="#calendar">Календарь</a></div></div>'+
+        '<div class="toolbar"><div class="segments">'+btn('Все задачи','all')+btn('Мои задачи','mine')+'<select id="board-filter" aria-label="Доска по делу"><option value="0">Все дела</option>'+options(state.matters,m=>m.title,state.boardMatterId)+'</select></div><div class="segments">'+
+        btn('Доска','board')+btn('Гант','gantt')+'<a class="secondary" href="#calendar'+(state.boardMatterId?'/'+state.boardMatterId:'')+'">Календарь</a></div></div>'+
         (state.view==='gantt'?gantt(all):'<div class="board">'+Object.entries(lanes).map(([id,title])=>{
             const tasks=all.filter(t=>t.status===id);
             return '<section class="lane" data-status="'+id+'"><h2><i></i>'+title+'<span>'+tasks.length+'</span></h2>'+
@@ -121,21 +121,22 @@ function gantt(tasks) {
 async function calendarPage() {
     const events=await api('/events');
     state.events=events;
+    const filter=Number(location.hash.split('/')[1])||null;
     const d=state.day, year=d.getFullYear(), month=d.getMonth();
     const first=state.period==='month'?new Date(year,month,1):new Date(year,month,d.getDate());
     first.setDate(first.getDate()-(first.getDay()+6)%7);
     const last=new Date(year,month+1,0);
     const count=state.period==='month'?Math.ceil(((new Date(year,month,1).getDay()+6)%7+last.getDate())/7)*7:7;
-    return section('ПЛАНИРОВАНИЕ','Календарь','События и сроки по делам.',btn('+ Событие','new-event',true))+
+    return section('ПЛАНИРОВАНИЕ','Календарь',filter?esc(state.matters.find(m=>m.id===filter)?.title||'События и сроки по делу.'):'События и сроки по делам.',btn('+ Событие','new-event',true))+
         '<div class="toolbar"><div class="segments">'+btn('‹','previous')+btn('Сегодня','today')+btn('›','next')+'<strong>'+d.toLocaleDateString('ru-RU',{month:'long',year:'numeric'})+'</strong></div><div class="segments">'+
         btn('Месяц','month')+btn('Неделя','week')+'</div></div><div class="calendar '+state.period+'">'+
         ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(day=>'<div class="weekday">'+day+'</div>').join('')+
         Array.from({length:count},(_,i)=>{
             const day=new Date(first); day.setDate(first.getDate()+i);
             const key=iso(day);
-            const tasks=state.tasks.filter(t=>t.due_on===key);
+            const tasks=state.tasks.filter(t=>t.due_on===key&&(!filter||t.matter_id===filter));
             return '<div class="day '+(day.getMonth()!==month?'outside ':'')+(key===iso(new Date())?'today':'')+'"><strong>'+day.getDate()+'</strong>'+
-                events.filter(e=>iso(new Date(e.starts_at))===key).map(e=>btn(esc(localTime(e.starts_at)+' '+e.title),'event',false,e.id)).join('')+
+                events.filter(e=>iso(new Date(e.starts_at))===key&&(!filter||e.matter_id===filter)).map(e=>btn(esc(localTime(e.starts_at)+' '+e.title),'event',false,e.id)).join('')+
                 tasks.map(t=>btn(esc(t.title),'task',false,t.id)).join('')+'</div>';
         }).join('')+'</div>';
 }
@@ -170,10 +171,13 @@ async function matterPage() {
 async function documentsPage() {
     const [docs,folders]=await Promise.all([api('/documents'),api('/folders')]);
     state.folders=folders;
+    state.documents=docs;
     const folder=Number(state.folderId||0);
+    const current=folders.find(row=>row.id===folder);
+    const canMirror=current && state.user.integrations.drive==='live' && manage(state.matters.find(m=>m.id===current.matter_id));
     return section('БИБЛИОТЕКА','Документы','Файлы по клиентам, делам и задачам.',btn('+ Загрузить','upload',true))+
-        '<div class="toolbar"><div class="segments">'+btn('Все файлы','folder-filter',false,0)+folders.map(f=>btn(esc(f.name),'folder-filter',false,f.id)).join('')+'</div>'+btn('+ Папка','new-folder')+'</div>'+
-        '<div class="table">'+(docs.filter(d=>!folder||d.folder_id===folder).map(d=>'<div class="row"><div><a href="/api/v1/documents/'+d.id+'/content">'+esc(d.name)+'</a><small>'+esc(d.matter_title)+'</small></div><span>'+Math.ceil(d.size/1024)+' КБ</span></div>').join('')||empty('В этой папке пока нет документов.'))+'</div>';
+        '<div class="toolbar"><div class="segments">'+btn('Все файлы','folder-filter',false,0)+folders.map(f=>btn(esc(f.name),'folder-filter',false,f.id)).join('')+'</div>'+'<div class="segments">'+(canMirror?btn(current.drive_enabled?'Отключить Drive':'Включить Drive','folder-drive',false,current.id):'')+btn('+ Папка','new-folder')+'</div></div>'+
+        '<div class="table">'+(docs.filter(d=>!folder||d.folder_id===folder).map(d=>'<div class="row"><div><a href="/api/v1/documents/'+d.id+'/content">'+esc(d.name)+'</a><small>'+esc(d.matter_title)+'</small></div><span>'+Math.ceil(d.size/1024)+' КБ</span>'+btn('Версии и связи','document-detail',false,d.id)+'</div>').join('')||empty('В этой папке пока нет документов.'))+'</div>';
 }
 async function messages(id) {
     const rows=await api('/conversations/'+id+'/messages');
@@ -181,11 +185,13 @@ async function messages(id) {
     return rows;
 }
 function messageList(rows) {
+    const byId=new Map(rows.map(row=>[row.id,row]));
     return rows.map(m=>'<div class="bubble '+(m.staff_id===state.user.id?'own':'')+'"><strong>'+esc(m.name||'ИИ-помощник')+'</strong>'+
-        (m.reply_to?'<small>Ответ на сообщение '+esc(m.reply_to)+'</small>':'')+'<p>'+esc(m.body)+'</p><small>'+localTime(m.sent_at)+'</small>'+
+        (m.reply_to?'<small>Ответ · '+esc(byId.get(m.reply_to)?.body?.slice(0,100)||('сообщение '+m.reply_to))+'</small>':'')+'<p>'+esc(m.body)+'</p><small>'+localTime(m.sent_at)+'</small>'+
         btn('Ответить','reply',false,m.id)+'</div>').join('')||empty('Начните обсуждение.');
 }
 function compose(id, inTask) {
+    state.chatLastMessage=null;
     return '<form class="compose" data-conversation="'+id+'" '+(inTask?'data-task-compose':'')+'><input name="body" maxlength="4000" required placeholder="Написать сообщение" aria-label="Текст сообщения"><button class="primary">Отправить</button></form>';
 }
 async function chatsPage() {
@@ -210,8 +216,9 @@ function notificationsPage() {
         btn('Открыть','task',false,n.task_id)+(n.read_at?'':btn('Прочитано','read',false,n.id))+'</div></div>').join('')||empty('Нет уведомлений.'))+'</div>';
 }
 async function settingsPage() {
-    const connections=await api('/calendar/connections');
+    const [connections,prefs]=await Promise.all([api('/calendar/connections'),api('/notification-preferences')]);
     state.connections=connections;
+    state.prefs=prefs;
     const leadMatters=state.matters.filter(m=>m.lead_id===state.user.id && !connections.some(c=>c.matter_id===m.id));
     const calendarControls=state.user.integrations.calendar==='off'?'':
         '<section class="table panel calendar-settings"><h2>Синхронизация календаря</h2>'+
@@ -224,7 +231,11 @@ async function settingsPage() {
     const names={calendar:'Google Calendar',drive:'Google Drive',ai:'ИИ-помощник',email:'Электронная почта',push:'Push'};
     return section('УПРАВЛЕНИЕ','Настройки','Учётная запись и локальные интеграции.')+
         '<div class="table"><div class="row"><strong>'+esc(state.user.name)+'</strong><span>'+roles[state.user.role]+'</span></div>'+
-        Object.entries(state.user.integrations).map(([key,value])=>'<div class="row"><span>'+names[key]+'</span><span class="chip">'+(value==='stub'?'Локальный режим':value==='live'?'Подключение Google':'Отключено')+'</span></div>').join('')+'</div>'+calendarControls;
+        Object.entries(state.user.integrations).map(([key,value])=>'<div class="row"><span>'+names[key]+'</span><span class="chip">'+(value==='stub'?'Локальный режим':value==='live'?'Внешний сервис':'Отключено')+'</span></div>').join('')+'</div>'+calendarControls+
+        '<section class="table panel calendar-settings"><h2>Каналы уведомлений</h2>'+
+        '<div class="row"><span>Email · '+(prefs.email?'Включено':'Выключено')+'</span><span>Push · '+(prefs.push?'Включено':'Выключено')+'</span>'+btn('Изменить','notification-prefs')+'</div></section>'+
+        (state.user.role==='admin'?'<section class="table panel calendar-settings"><h2>Сотрудники</h2>'+btn('+ Сотрудник','new-staff',true)+
+        state.staff.map(s=>'<div class="row"><strong>'+esc(s.name)+'</strong><span>'+roles[s.role]+'</span></div>').join('')+'</section>':'');
 }
 async function render() {
     if(!state.user) return login();
@@ -245,17 +256,20 @@ async function showTask(id) {
     const t=state.tasks.find(row=>row.id===id);
     if(!t) throw new Error('Задача недоступна.');
     const editable=manage(t)||t.owner_id===state.user.id;
-    const [team,c,activity,docs]=await Promise.all([api('/matters/'+t.matter_id+'/team'),api('/tasks/'+id+'/conversation','POST'),
-        api('/tasks/'+id+'/activity'),api('/documents')]);
+    const [team,c,activity,docs,dependencies]=await Promise.all([api('/matters/'+t.matter_id+'/team'),api('/tasks/'+id+'/conversation','POST'),
+        api('/tasks/'+id+'/activity'),api('/documents'),api('/tasks/'+id+'/dependencies')]);
     state.openTask=id;
     const history=await messages(c.id);
     const teamChoices=options(team,s=>s.name,t.owner_id);
     const status=Object.entries(lanes).map(([value,text])=>'<option value="'+value+'" '+(t.status===value?'selected':'')+'>'+text+'</option>').join('');
     form(t.title,'<p class="muted">'+esc(t.client_name+' · '+t.matter_title)+'</p>'+
-        (editable?select('Статус','status',status)+input('Срок','dueOn','date',t.due_on,false)+(manage(t)?select('Исполнитель','ownerId',teamChoices)+btn('Подобрать юриста','suggest',false,t.matter_id):''):''),
+        (editable?select('Статус','status',status)+input('Срок','dueOn','date',t.due_on,false)+(manage(t)?select('Исполнитель','ownerId',teamChoices)+'<div class="segments">'+btn('Подобрать юриста','suggest',false,t.matter_id)+btn('Автоназначение','auto-assign',false,t.id)+'</div>':''):''),
         async values=>{if(editable) await api('/tasks/'+id,'PATCH',{...values,version:t.version});await done();},editable?'Сохранить':'Закрыть');
-    dialog.insertAdjacentHTML('beforeend','<section class="task-discussion"><h2>Обсуждение</h2><div class="messages">'+messageList(history)+'</div>'+compose(c.id,true)+
-        '<h2>Документы</h2>'+docs.filter(d=>d.task_id===id).map(d=>'<p><a href="/api/v1/documents/'+d.id+'/content">'+esc(d.name)+'</a></p>').join('')+
+    const dependenciesPanel='<h2>Зависимости</h2>'+dependencies.map(row=>'<div class="row">'+btn(esc(row.title),'task',false,row.id)+
+        (editable?btn('Убрать','remove-dependency',false,row.id):'')+'</div>').join('')+
+        (editable?btn('+ Зависимость','dependency',false,id):'');
+    dialog.insertAdjacentHTML('beforeend','<section class="task-discussion">'+dependenciesPanel+'<h2>Обсуждение</h2><div class="messages">'+messageList(history)+'</div>'+compose(c.id,true)+
+        '<h2>Документы</h2>'+docs.filter(d=>d.task_ids.includes(id)).map(d=>'<p><a href="/api/v1/documents/'+d.id+'/content">'+esc(d.name)+'</a></p>').join('')+
         '<h2>История</h2>'+activity.map(a=>'<p>'+esc(a.name)+' · '+dateLabel(a.created_at)+' · '+esc(lanes[a.snapshot.status])+'</p>').join('')+'</section>');
 }
 const actions={
@@ -273,11 +287,29 @@ const actions={
     task:id=>showTask(Number(id)),
     'new-task':()=>{
         requireMatters();
-        form('Новая задача',input('Название','title')+select('Дело','matterId',options(state.matters,m=>m.title,state.matterId))+
+        form('Новая задача',input('Название','title')+select('Дело','matterId',options(state.matters,m=>m.title,state.boardMatterId||state.matterId))+
             input('Начало','startsOn','date','',false)+input('Срок','dueOn','date','',false)+
             select('Приоритет','priority','<option value="normal">Обычный</option><option value="high">Высокий</option>'),
         async values=>{await api('/tasks','POST',values);await done();},'Создать');
     },
+    dependency:id=>{
+        const task=state.tasks.find(t=>t.id===Number(id));
+        const choices=state.tasks.filter(t=>t.matter_id===task.matter_id && t.id!==task.id);
+        if(!choices.length) throw new Error('В этом деле пока нет другой задачи.');
+        form('Добавить зависимость',select('Предшествующая задача','dependency',options(choices,t=>t.title)),
+            async values=>{await api('/tasks/'+task.id+'/dependencies/'+values.dependency,'PUT');await showTask(task.id);});
+    },
+    'remove-dependency':async id=>{
+        await api('/tasks/'+state.openTask+'/dependencies/'+id,'DELETE');
+        await showTask(state.openTask);
+    },
+    'notification-prefs':()=>form('Каналы уведомлений',
+        '<label class="check"><input type="checkbox" name="email" '+(state.prefs.email?'checked':'')+'> Email</label>'+
+        '<label class="check"><input type="checkbox" name="push" '+(state.prefs.push?'checked':'')+'> Push</label>',
+        async values=>{const push=values.push==='on';await setPush(push);await api('/notification-preferences','PUT',{email:values.email==='on',push});await done();}),
+    'new-staff':()=>form('Добавить сотрудника',input('Имя','name')+input('Почта','email','email')+input('Временный пароль от 12 символов','password','password')+
+        select('Роль','role',Object.entries(roles).map(([key,name])=>'<option value="'+key+'">'+name+'</option>').join(''))+
+        input('Опыт через запятую','skills','text','',false),async values=>{await api('/staff','POST',values);await done();},'Добавить'),
     'new-event':()=>{
         requireMatters();
         eventForm(null);
@@ -332,6 +364,14 @@ const actions={
         if(recipient) recipient.value=ranked[0].id;
         showError(ranked[0].name+' · открытых задач по делу: '+ranked[0].load+(ranked[0].score?' · совпадения по опыту: '+ranked[0].score:''));
     },
+    'auto-assign':id=>{
+        const t=state.tasks.find(row=>row.id===Number(id));
+        form('Автоматически назначить задачу','<p>Система выберет юриста из команды дела по совпадению опыта и текущей нагрузке.</p>',async()=>{
+            const result=await api('/tasks/'+id+'/auto-assign','POST',{version:t.version});
+            await done();
+            showError(new Error('Исполнитель · '+result.candidate.name));
+        },'Назначить');
+    },
     'ai-brief':()=>generate('brief'),
     'ai-report':()=>generate('report'),
     'ai-tasks':()=>generate('tasks'),
@@ -341,12 +381,26 @@ const actions={
             async values=>{await api('/ai/'+id+'/apply','POST',values);await done();},'Назначить');
     },
     'folder-filter':id=>{state.folderId=Number(id);return render();},
+    'folder-drive':id=>{
+        const folder=state.folders.find(row=>row.id===Number(id));
+        const enabled=!folder.drive_enabled;
+        form(enabled?'Подключить папку к Google Drive':'Отключить Google Drive',
+            enabled?'<p>Новые версии в этой папке будут копироваться на настроенный диск Google.</p>':'<p>Ранее загруженные копии сохранятся на диске.</p>',
+            async()=>{await api('/folders/'+id+'/drive','PATCH',{enabled});await done();},enabled?'Подключить':'Отключить');
+    },
     'new-folder':()=>{
         requireMatters();
         form('Новая папка',select('Дело','matterId',options(state.matters,m=>m.title))+input('Название','name'),
             async values=>{await api('/folders','POST',values);await done();},'Создать');
     },
     upload:uploadForm,
+    'document-detail':documentDetails,
+    'new-version':id=>form('Новая версия',input('Файл до 5 МБ','file','file'),async(values,node)=>{
+        const file=node.elements.file.files[0];
+        await api('/documents/'+id+'/versions','POST',{name:file.name,content:await fileContent(file)});
+        await render();
+        await documentDetails(id);
+    },'Загрузить'),
     'chat-filter':id=>{state.chatKind=id;return render();},
     chat:id=>{state.chatId=Number(id);state.replyTo=null;return render();},
     'new-chat':()=>{
@@ -375,10 +429,10 @@ function localDateTime(value) {
     return iso(date)+'T'+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
 }
 function eventForm(event) {
-    const editable=!event||manage(state.matters.find(m=>m.id===event.matter_id));
+    const editable=!event||event.created_by===state.user.id||manage(state.matters.find(m=>m.id===event.matter_id));
     const fields=(event?'':select('Дело','matterId',options(state.matters,m=>m.title)))+input('Название','title','text',event?.title||'')+
         input('Начало','startsAt','datetime-local',localDateTime(event?.starts_at))+input('Окончание','endsAt','datetime-local',localDateTime(event?.ends_at))+
-        (event&&editable?'<div class="segments">'+btn('Удалить событие','delete-event',false,event.id)+(state.user.integrations.calendar!=='off'?btn('Синхронизировать с календарём','export-event',false,event.id):'')+'</div>':'');
+        (event&&editable?'<div class="segments">'+btn('Удалить событие','delete-event',false,event.id)+(state.user.integrations.calendar!=='off'&&state.matters.find(m=>m.id===event.matter_id)?.lead_id===state.user.id?btn('Синхронизировать с календарём','export-event',false,event.id):'')+'</div>':'');
     form(event?'Событие':'Новое событие',fields,async values=>{
         if(editable) await api('/events'+(event?'/'+event.id:''),event?'PATCH':'POST',{...values,startsAt:new Date(values.startsAt).toISOString(),endsAt:new Date(values.endsAt).toISOString()});
         await done();
@@ -424,19 +478,61 @@ async function stubForm(id) {
         controls.endsAt.value=localDateTime(row?.end.dateTime);
     };
 }
+async function setPush(enabled) {
+    if(state.user.integrations.push!=='live') return;
+    if(!enabled) {
+        await api('/push/subscription','DELETE');
+        return;
+    }
+    if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))
+        throw new Error('Для push нужен поддерживаемый браузер и защищённый адрес.');
+    const permission=await Notification.requestPermission();
+    if(permission!=='granted') throw new Error('Разрешите уведомления в браузере.');
+    await navigator.serviceWorker.register('/sw.js');
+    const registration=await navigator.serviceWorker.ready;
+    let subscription=await registration.pushManager.getSubscription();
+    const {publicKey}=await api('/push/config');
+    const encoded=publicKey.replace(/-/g,'+').replace(/_/g,'/');
+    const key=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    const prior=subscription?.options.applicationServerKey;
+    if(subscription && (!prior || new Uint8Array(prior).some((byte,i)=>byte!==key[i]))) {
+        await subscription.unsubscribe();
+        subscription=null;
+    }
+    subscription=subscription || await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+    await api('/push/subscription','PUT',subscription.toJSON());
+}
+function fileContent(file) {
+    if(file.size>5*1024*1024) throw new Error('Выберите файл до 5 МБ.');
+    return new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result.split(',')[1]);
+        reader.onerror=reject;
+        reader.readAsDataURL(file);
+    });
+}
+async function documentDetails(id) {
+    const doc=state.documents.find(row=>row.id===Number(id));
+    const versions=await api('/documents/'+id+'/versions');
+    const tasks=state.tasks.filter(t=>t.matter_id===doc.matter_id && !doc.task_ids.includes(t.id));
+    const links=state.tasks.filter(t=>doc.task_ids.includes(t.id));
+    form(doc.name,'<h2>Версии</h2>'+versions.map(v=>'<div class="row"><a href="/api/v1/documents/'+id+'/versions/'+v.id+'/content">'+
+        esc(v.sequence+' · '+v.name)+'</a><small>'+dateLabel(v.uploaded_at)+(v.actor?' · '+esc(v.actor):'')+'</small></div>').join('')+
+        btn('+ Новая версия','new-version',false,id)+'<h2>Связанные задачи</h2>'+links.map(t=>btn(esc(t.title),'task',false,t.id)).join('')+
+        (tasks.length?select('Добавить связь','taskId',options(tasks,t=>t.title)):''),
+        async values=>{
+            if(values.taskId) await api('/documents/'+id+'/task-links/'+values.taskId,'PUT');
+            await render();
+            await documentDetails(id);
+        },tasks.length?'Связать':'Обновить');
+}
 function uploadForm() {
     requireMatters();
     const filters='<label>Папка<select name="folderId"></select></label><label>Задача<select name="taskId"></select></label>';
     form('Загрузить документ',select('Дело','matterId',options(state.matters,m=>m.title))+filters+input('Файл до 5 МБ','file','file'),
         async (values,node)=>{
             const file=node.elements.file.files[0];
-            if(file.size>5*1024*1024) throw new Error('Выберите файл до 5 МБ.');
-            const encoded=await new Promise((resolve,reject)=>{
-                const reader=new FileReader();
-                reader.onload=()=>resolve(reader.result.split(',')[1]);
-                reader.onerror=reject;
-                reader.readAsDataURL(file);
-            });
+            const encoded=await fileContent(file);
             await api('/documents','POST',{matterId:values.matterId,folderId:values.folderId,taskId:values.taskId,name:file.name,content:encoded});
             await done();
         },'Загрузить');
@@ -471,6 +567,11 @@ document.addEventListener('input',event=>{
     const query=event.target.value.trim().toLowerCase();
     document.querySelectorAll('.client-row').forEach(row=>row.hidden=!row.dataset.search.includes(query));
 });
+document.addEventListener('change',event=>{
+    if(event.target.id!=='board-filter') return;
+    state.boardMatterId=Number(event.target.value);
+    void render().catch(showError);
+});
 document.addEventListener('dragstart',event=>{
     const card=event.target.closest('[draggable=true][data-task]');
     if(card) event.dataTransfer.setData('text/plain',card.dataset.task);
@@ -494,4 +595,25 @@ async function boot() {
         login();
     }
 }
+let polling=false;
+setInterval(async()=>{
+    if(!state.user || document.hidden || polling) return;
+    polling=true;
+    try {
+        const compose=document.querySelector('dialog[open] .compose') || app.querySelector('.compose');
+        if(!compose||!compose.offsetParent) return;
+        const id=compose.dataset.conversation;
+        const rows=await messages(id);
+        if(!compose.isConnected||!compose.offsetParent) return;
+        const last=rows.at(-1)?.id ?? '';
+        if(state.chatLastMessage===last) return;
+        const container=compose.parentElement.querySelector('.messages');
+        if(!container) return;
+        const atEnd=container.scrollHeight-container.scrollTop-container.clientHeight<40;
+        container.innerHTML=messageList(rows);
+        state.chatLastMessage=last;
+        if(atEnd) container.scrollTop=container.scrollHeight;
+    } catch(error) { if(error.status===401) {state.user=null;login();} }
+    finally {polling=false;}
+},4000);
 void boot();

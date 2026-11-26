@@ -12,6 +12,9 @@
   },
   "dependencies": {
     "express": "^4.19.2",
-    "pg": "^8.23.1"
+    "google-auth-library": "^11.3.4",
+    "nodemailer": "^10.6.1",
+    "pg": "^8.23.1",
+    "web-push": "^4.0.0"
   }
 }
