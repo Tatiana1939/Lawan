@@ -4,12 +4,14 @@
   "description": "Lawan — CRM-система для адвокатских образований",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node workspace/server.js",
+    "start:prototype": "node server.js"
   },
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
-    "express": "^4.19.2"
+    "express": "^4.19.2",
+    "pg": "^8.23.1"
   }
 }
