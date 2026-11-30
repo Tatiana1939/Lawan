@@ -10,10 +10,11 @@
 npm ci
 $env:DATABASE_URL = 'postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/lawan'
 $env:LAWAN_DEMO = 'true'
+$env:LAWAN_DEMO_PASSWORD = 'CHANGE_TO_A_PRIVATE_PASSWORD_12+_CHARS'
 npm start
 ```
 
-Откройте [Lawan](http://127.0.0.1:3000). В новой демобазе доступны четыре учётные записи с паролем `lawan-demo`.
+Откройте [Lawan](http://127.0.0.1:3000). В новой демобазе доступны четыре тестовые учётные записи. Их пароль задаётся через `LAWAN_DEMO_PASSWORD`; для удалённой базы он обязателен и должен быть не короче 12 символов. Не отправляйте пароль в чат и не добавляйте `.env` в Git.
 
 | Роль | Почта |
 | --- | --- |

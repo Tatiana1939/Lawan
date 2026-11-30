@@ -7,8 +7,11 @@ const roles = { admin:'Администратор', lead:'Руководител
 const lanes = { todo:'К выполнению', doing:'В работе', done:'Готово' };
 const marks = { tasks:'▤',calendar:'▦',clients:'◫',documents:'▱',chats:'◉',notifications:'◌',settings:'⚙' };
 const state = { user:null, tasks:[], clients:[], matters:[], staff:[], notifications:[], view:'board',
-    period:'month', day:new Date(), clientId:null, matterId:null, chatId:null, chatKind:'all', taskTab:'all' };
+    period:'month', day:new Date(), clientId:null, matterId:null, chatId:null, chatKind:'all', taskTab:'all',
+    aiWidgetOpen:false, aiConversationId:null, aiWidgetRows:[] };
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+// Рендерим только ограниченный безопасный Markdown после HTML-экранирования.
+const formatMessage = value => esc(value).replace(/\*\*(.+?)\*\*/gs,'<strong>$1</strong>');
 const iso = date => [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
 const dateLabel = value => value ? new Date(String(value).length===10 ? value+'T12:00:00' : value).toLocaleDateString('ru-RU',{day:'numeric',month:'short'}) : '';
 const localTime = value => new Date(value).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
@@ -73,6 +76,7 @@ function shell(content) {
         '<main>'+content+'</main></div></div>';
 }
 function login() {
+    document.querySelector('.ai-widget')?.remove();
     app.innerHTML='<main class="login"><form><div class="brand"><span class="logo">L</span>Lawan</div><h1>Рабочее пространство</h1><p>Войдите, чтобы открыть дела и задачи команды.</p>'+
         input('Почта','email','email')+input('Пароль','password','password')+'<button class="primary">Войти</button></form></main>';
     app.querySelector('form').onsubmit=async event=>{
@@ -187,7 +191,7 @@ async function messages(id) {
 function messageList(rows) {
     const byId=new Map(rows.map(row=>[row.id,row]));
     return rows.map(m=>'<div class="bubble '+(m.staff_id===state.user.id?'own':'')+'"><strong>'+esc(m.name||'ИИ-помощник')+'</strong>'+
-        (m.reply_to?'<small>Ответ · '+esc(byId.get(m.reply_to)?.body?.slice(0,100)||('сообщение '+m.reply_to))+'</small>':'')+'<p>'+esc(m.body)+'</p><small>'+localTime(m.sent_at)+'</small>'+
+        (m.reply_to?'<small>Ответ · '+formatMessage(byId.get(m.reply_to)?.body?.slice(0,100)||('сообщение '+m.reply_to))+'</small>':'')+'<p>'+formatMessage(m.body)+'</p><small>'+localTime(m.sent_at)+'</small>'+
         btn('Ответить','reply',false,m.id)+'</div>').join('')||empty('Начните обсуждение.');
 }
 function compose(id, inTask) {
@@ -238,11 +242,40 @@ async function settingsPage() {
         state.staff.map(s=>'<div class="row"><strong>'+esc(s.name)+'</strong><span>'+roles[s.role]+'</span></div>').join('')+'</section>':'');
 }
 async function render() {
-    if(!state.user) return login();
+    if(!state.user) {login();return;}
     const pages={tasks:taskPage,calendar:calendarPage,clients:()=>state.matterId?matterPage():clientsPage(),
         documents:documentsPage,chats:chatsPage,notifications:notificationsPage,settings:settingsPage};
     if(!pages[nav()]) {location.hash='tasks';return;}
     shell(await pages[nav()]());
+    syncAIWidget();
+}
+function assistantMessages(rows) {
+    return rows.map(message=>'<article class="ai-widget-message '+(message.staff_id===state.user.id?'own':'')+'"><p>'+formatMessage(message.body)+'</p><time>'+localTime(message.sent_at)+'</time></article>').join('')||
+        '<p class="ai-widget-empty">Напишите вопрос — история сохранится в рабочем чате.</p>';
+}
+function syncAIWidget() {
+    if(!state.user||state.user.integrations.ai==='off') {document.querySelector('.ai-widget')?.remove();return;}
+    let root=document.querySelector('.ai-widget');
+    if(!root) {root=document.createElement('div');root.className='ai-widget';document.body.append(root);}
+    root.innerHTML='<section class="ai-widget-panel" '+(state.aiWidgetOpen?'':'hidden')+' aria-label="Чат с ИИ-помощником">'+
+        '<header><div><strong>ИИ-помощник</strong><small>История сохраняется в чатах Lawan</small></div><button type="button" data-ai-widget-action="close" aria-label="Свернуть чат">×</button></header>'+
+        '<div class="ai-widget-messages">'+assistantMessages(state.aiWidgetRows)+'</div>'+
+        (state.aiWidgetOpen&&state.aiConversationId?'<form class="compose" data-conversation="'+state.aiConversationId+'" data-ai-widget-compose><input name="body" maxlength="4000" required placeholder="Написать сообщение…" aria-label="Сообщение ИИ-помощнику"><button class="primary" aria-label="Отправить">➤</button></form>':'<p class="ai-widget-loading">'+(state.aiWidgetOpen?'Открываю чат…':'')+'</p>')+
+        '</section><button type="button" class="ai-widget-launcher" data-ai-widget-action="toggle" aria-label="Открыть чат с ИИ" aria-expanded="'+state.aiWidgetOpen+'">✦</button>';
+}
+async function toggleAIWidget() {
+    state.aiWidgetOpen=!state.aiWidgetOpen;
+    syncAIWidget();
+    if(!state.aiWidgetOpen) return;
+    const chats=await api('/conversations');
+    let chat=chats.find(row=>row.kind==='assistant');
+    if(!chat) chat=await api('/conversations','POST',{kind:'assistant'});
+    state.aiConversationId=chat.id;
+    state.aiWidgetRows=await messages(chat.id);
+    syncAIWidget();
+    const list=document.querySelector('.ai-widget-messages');
+    if(list) list.scrollTop=list.scrollHeight;
+    document.querySelector('.ai-widget input')?.focus();
 }
 async function done() {
     if(dialog.open) dialog.close();
@@ -547,6 +580,12 @@ function uploadForm() {
 }
 
 document.addEventListener('click',event=>{
+    const aiButton=event.target.closest('[data-ai-widget-action]');
+    if(aiButton) {
+        if(aiButton.dataset.aiWidgetAction==='close') {state.aiWidgetOpen=false;syncAIWidget();}
+        else void toggleAIWidget().catch(showError);
+        return;
+    }
     const button=event.target.closest('[data-action]');
     if(!button) return;
     if(button.dataset.action==='close') state.replyTo=null;
@@ -558,8 +597,14 @@ document.addEventListener('submit',event=>{
     event.preventDefault();
     const submit=target.querySelector('button');
     submit.disabled=true;
-    void api('/conversations/'+target.dataset.conversation+'/messages','POST',{body:target.elements.body.value,replyTo:state.replyTo})
-        .then(()=>{state.replyTo=null;return target.hasAttribute('data-task-compose')?showTask(state.openTask):render();})
+    const isWidget=target.hasAttribute('data-ai-widget-compose');
+    const body=target.elements.body.value;
+    void api('/conversations/'+target.dataset.conversation+'/messages','POST',{body,replyTo:isWidget?null:state.replyTo})
+        .then(async()=>{
+            state.replyTo=null;
+            if(isWidget) {state.aiWidgetRows=await messages(Number(target.dataset.conversation));syncAIWidget();document.querySelector('.ai-widget input')?.focus();return;}
+            return target.hasAttribute('data-task-compose')?showTask(state.openTask):render();
+        })
         .catch(showError).finally(()=>submit.disabled=false);
 });
 document.addEventListener('input',event=>{
@@ -600,13 +645,16 @@ setInterval(async()=>{
     if(!state.user || document.hidden || polling) return;
     polling=true;
     try {
-        const compose=document.querySelector('dialog[open] .compose') || app.querySelector('.compose');
+        const compose=document.querySelector('.ai-widget .ai-widget-panel:not([hidden]) .compose') ||
+            document.querySelector('dialog[open] .compose') || app.querySelector('.compose');
         if(!compose||!compose.offsetParent) return;
         const id=compose.dataset.conversation;
         const rows=await messages(id);
         if(!compose.isConnected||!compose.offsetParent) return;
         const last=rows.at(-1)?.id ?? '';
-        if(state.chatLastMessage===last) return;
+        const isWidget=compose.hasAttribute('data-ai-widget-compose');
+        if((isWidget?state.aiWidgetRows.at(-1)?.id:state.chatLastMessage)===last) return;
+        if(isWidget) {state.aiWidgetRows=rows;syncAIWidget();const list=document.querySelector('.ai-widget-messages');if(list) list.scrollTop=list.scrollHeight;return;}
         const container=compose.parentElement.querySelector('.messages');
         if(!container) return;
         const atEnd=container.scrollHeight-container.scrollTop-container.clientHeight<40;

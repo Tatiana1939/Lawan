@@ -4,7 +4,8 @@ const {createCalendarProvider, syncCalendar}=require('./calendar');
 
 function createAdapters(env = process.env) {
     function choose(key, adapter, live) {
-        const mode = env['LAWAN_' + key] || 'stub';
+        const configuredProvider=(env.PROVIDER||'gigachat').toLowerCase();
+        const mode = env['LAWAN_' + key] || (key==='AI'&&env.GIGACHAT_CREDENTIALS&&configuredProvider==='gigachat'?'live':'stub');
         if (mode === 'stub') return adapter;
         if (mode === 'off') return null;
         if (mode === 'live') return live(env);

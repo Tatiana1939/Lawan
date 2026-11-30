@@ -40,6 +40,16 @@ async function bootstrap(pool) {
             [email.toLowerCase(),hash(password)]);
             return;
         }
+        const demoPassword = process.env.LAWAN_DEMO_PASSWORD || 'lawan-demo';
+        if (process.env.LAWAN_DEMO_PASSWORD && demoPassword.length < 12) {
+            throw new Error('LAWAN_DEMO_PASSWORD должен содержать не менее 12 символов.');
+        }
+        let databaseHost = '';
+        try { databaseHost = new URL(process.env.DATABASE_URL).hostname; } catch {}
+        if (!['localhost','127.0.0.1','::1'].includes(databaseHost) &&
+            (!process.env.LAWAN_DEMO_PASSWORD || demoPassword.length < 12)) {
+            throw new Error('Для удалённой демобазы задайте LAWAN_DEMO_PASSWORD длиной не менее 12 символов.');
+        }
         const staff = [
             ['admin', 'Мария Волкова', []],
             ['lead', 'Анна Орлова', ['арбитраж']],
@@ -51,7 +61,7 @@ async function bootstrap(pool) {
         const ids = {};
         for (const [role, name, skills] of staff) {
             const { rows } = await db.query('INSERT INTO staff(email,name,password,role,skills) VALUES($1,$2,$3,$4,$5) RETURNING id',
-                [role + '@lawan.test', name, hash('lawan-demo'), role, skills]);
+                [role + '@lawan.test', name, hash(demoPassword), role, skills]);
             ids[role] = rows[0].id;
         }
         for (const [name, category, title, tasks] of [
@@ -75,6 +85,29 @@ async function bootstrap(pool) {
                     VALUES($1,$2,$3,$4,CURRENT_DATE-3,CURRENT_DATE+$5::int,$6)`,[matter.id,ids.lawyer,title,status,offset,priority]);
             }
         }
+        const {rows:[matter]}=await db.query("SELECT id FROM matter WHERE title='Взыскание задолженности' LIMIT 1");
+        const {rows:[task]}=await db.query("SELECT id,title FROM task WHERE matter_id=$1 ORDER BY id LIMIT 1",[matter.id]);
+        const members=Object.values(ids);
+        const group=await db.query("INSERT INTO conversation(title,kind) VALUES('Обсуждение дела: Взыскание задолженности','group') RETURNING id");
+        for(const id of members) await db.query('INSERT INTO conversation_member(conversation_id,staff_id) VALUES($1,$2)',[group.rows[0].id,id]);
+        for(const [staffId,body,minutesAgo] of [
+            [ids.lead,'Проверим расчёт задолженности и подготовим проект претензии.',35],
+            [ids.lawyer,'Начал проверку. Соберу переписку и сверю сумму по документам.',22],
+            [ids.assistant,'Черновик претензии подготовлю после сверки расчёта.',10]
+        ]) await db.query('INSERT INTO message(conversation_id,staff_id,body,sent_at) VALUES($1,$2,$3,now()-$4::int*interval \'1 minute\')',
+            [group.rows[0].id,staffId,body,minutesAgo]);
+        const taskChat=await db.query('INSERT INTO conversation(title,kind,task_id) VALUES($1,\'task\',$2) RETURNING id',[task.title,task.id]);
+        for(const id of members) await db.query('INSERT INTO conversation_member(conversation_id,staff_id) VALUES($1,$2)',[taskChat.rows[0].id,id]);
+        await db.query('INSERT INTO message(conversation_id,staff_id,body) VALUES($1,$2,$3)',
+            [taskChat.rows[0].id,ids.lead,'Здесь можно обсудить ход выполнения задачи.']);
+        for(const id of members) {
+            const assistantChat=await db.query("INSERT INTO conversation(title,kind,direct_key) VALUES('ИИ-помощник','assistant',$1) RETURNING id",['ai:'+id]);
+            await db.query('INSERT INTO conversation_member(conversation_id,staff_id) VALUES($1,$2)',[assistantChat.rows[0].id,id]);
+        }
+        await db.query(`INSERT INTO calendar_event(matter_id,title,starts_at,ends_at,created_by) VALUES
+            ($1,'Проверить срок по делу',(CURRENT_DATE+1)::date+time '11:00',(CURRENT_DATE+1)::date+time '11:30',$2),
+            ($1,'Встреча по проекту претензии',(CURRENT_DATE+3)::date+time '15:00',(CURRENT_DATE+3)::date+time '16:00',$2)`,
+        [matter.id,ids.lead]);
     });
 }
 

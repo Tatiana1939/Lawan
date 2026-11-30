@@ -1,5 +1,17 @@
 const express = require('express');
 const { join } = require('node:path');
+
+// Подхватываем настройки проекта, сохраняя переменные, переданные оболочкой.
+const envFile = join(__dirname, '..', '.env');
+try {
+    const { readFileSync } = require('node:fs');
+    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+        const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+        if (match && !(match[1] in process.env)) process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
+    }
+} catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+}
 const { Pool, bootstrap } = require('./db');
 const { createApi } = require('./api');
 const { createAdapters, scanDeadlines, syncConnectedCalendars } = require('./integrations');

@@ -21,6 +21,15 @@ function field(value, max = 200) {
 
 function createApi(pool, adapters) {
     const router = express.Router();
+    const aiWindows = new Map();
+    function limitAssistantRequests(userId) {
+        const now=Date.now();
+        let window=aiWindows.get(userId);
+        if(!window||now-window.startedAt>=60_000) {window={startedAt:now,count:0};aiWindows.set(userId,window);}
+        if(window.count>=10) fail(429,'Слишком много запросов к ИИ. Попробуйте через минуту.');
+        window.count++;
+        if(aiWindows.size>1000) for(const [id,item] of aiWindows) if(now-item.startedAt>=60_000) aiWindows.delete(id);
+    }
     const add = (method, path, handler) => router[method](path, (req, res, next) =>
         Promise.resolve().then(() => handler(req, res)).catch(next));
     const one = async (db, sql, args) => (await db.query(sql, args)).rows[0];
@@ -296,7 +305,17 @@ function createApi(pool, adapters) {
     add('post','/conversations/:id/messages',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
         const body=field(req.body.body,4000);
-        const reply=c.kind==='assistant' && adapters.ai ? await adapters.ai.reply(body) : null;
+        let reply=null;
+        if(c.kind==='assistant'&&adapters.ai) {
+            limitAssistantRequests(req.user.id);
+            const prior=await one(pool,`SELECT COALESCE(json_agg(item ORDER BY item.id),'[]'::json) AS history FROM (
+                SELECT x.id,x.staff_id,x.body FROM message x WHERE x.conversation_id=$1 ORDER BY x.id DESC LIMIT 20
+            ) item`,[c.id]);
+            const history=(prior?.history||[]).reverse().map(item=>({role:item.staff_id?'user':'assistant',content:item.body}));
+            const generated=await adapters.ai.reply(body,history);
+            if(typeof generated!=='string'||!generated.trim()||generated.length>8000) fail(502,'ИИ вернул некорректный ответ. Попробуйте задать вопрос иначе.');
+            reply=generated.trim();
+        }
         const row=await transaction(pool,async db=>{
             const message=await one(db,'INSERT INTO message(conversation_id,staff_id,body,reply_to) VALUES($1,$2,$3,$4) RETURNING *',
                 [c.id,req.user.id,body,req.body.replyTo || null]);
