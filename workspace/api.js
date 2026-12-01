@@ -19,6 +19,18 @@ function field(value, max = 200) {
     return value.trim();
 }
 
+function calendarColor(value) {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) fail(400,'Выберите цвет заливки.');
+    return value.toLowerCase();
+}
+
+function deadlineTime(date, value) {
+    if (value == null || value === '') return null;
+    if (!date) fail(400,'Для времени срока укажите дату.');
+    if (typeof value !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) fail(400,'Проверьте время срока.');
+    return value;
+}
 function createApi(pool, adapters) {
     const router = express.Router();
     const aiWindows = new Map();
@@ -61,9 +73,9 @@ function createApi(pool, adapters) {
         const owner = Number(body.ownerId || user.id);
         if (owner !== user.id && !manager(user,m)) fail(403,'Назначение доступно руководителю дела.');
         await eligible(db,m,owner);
-        const row = await one(db,`INSERT INTO task(matter_id,owner_id,title,starts_on,due_on,priority)
-            VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
-        [m.id,owner,field(body.title),body.startsOn || null,body.dueOn || null,body.priority || 'normal']);
+        const row = await one(db,`INSERT INTO task(matter_id,owner_id,title,starts_on,due_on,priority,due_time,calendar_color)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+        [m.id,owner,field(body.title),body.startsOn || null,body.dueOn || null,body.priority || 'normal',deadlineTime(body.dueOn,body.dueTime),calendarColor(body.calendarColor)]);
         await record(db,user,row);
         await assigned(db,row);
         return row;
@@ -176,11 +188,13 @@ function createApi(pool, adapters) {
             if (!manager(req.user,old) && (old.owner_id !== req.user.id || owner !== old.owner_id)) fail(403,'Нет доступа к изменению задачи.');
             const m=await matter(db,old.matter_id,req.user);
             await eligible(db,m,owner);
+            const date=Object.hasOwn(req.body,'dueOn') ? req.body.dueOn || null : old.due_on;
+            const time=Object.hasOwn(req.body,'dueTime') ? deadlineTime(date,req.body.dueTime) : date ? old.due_time : null;
             const next=await one(db,`UPDATE task SET status=$2,owner_id=$3,version=version+1,
                 schedule_revision=schedule_revision+CASE WHEN owner_id<>$3 OR
-                    ($2='done')<>(status='done') OR due_on IS DISTINCT FROM $4::date THEN 1 ELSE 0 END,
-                due_on=$4::date WHERE id=$1 RETURNING *`,[old.id,req.body.status ?? old.status,owner,
-                Object.hasOwn(req.body,'dueOn') ? req.body.dueOn || null : old.due_on]);
+                    ($2='done')<>(status='done') OR due_on IS DISTINCT FROM $4::date OR due_time IS DISTINCT FROM $5::time THEN 1 ELSE 0 END,
+                due_on=$4::date,due_time=$5::time,calendar_color=$6 WHERE id=$1 RETURNING *`,[old.id,req.body.status ?? old.status,owner,
+                date,time,Object.hasOwn(req.body,'calendarColor') ? calendarColor(req.body.calendarColor) : old.calendar_color]);
             await record(db,req.user,next);
             if(owner!==old.owner_id) await assigned(db,next);
             return next;

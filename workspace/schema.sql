@@ -156,3 +156,7 @@ CREATE TABLE IF NOT EXISTS delivery_retry (
   channel text, attempts integer NOT NULL DEFAULT 0, available_at timestamptz NOT NULL,
   PRIMARY KEY(notification_id,channel)
 );
+
+ALTER TABLE task ADD COLUMN IF NOT EXISTS due_time time CHECK (due_time IS NULL OR due_on IS NOT NULL);
+
+ALTER TABLE task ADD COLUMN IF NOT EXISTS calendar_color text CHECK (calendar_color ~ '^#[0-9a-f]{6}$');
