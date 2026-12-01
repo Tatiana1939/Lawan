@@ -19,7 +19,8 @@ function field(value, max = 200) {
     return value.trim();
 }
 
-function createApi(pool, adapters) {
+function createApi(pool, adapters, publicOrigin) {
+    const securePublicOrigin = publicOrigin?.startsWith('https://');
     const router = express.Router();
     const aiWindows = new Map();
     function limitAssistantRequests(userId) {
@@ -81,7 +82,7 @@ function createApi(pool, adapters) {
     router.use((req,res,next) => {
         res.set('Cache-Control','no-store');
         if (!['GET','HEAD','OPTIONS'].includes(req.method) && req.headers.origin &&
-            req.headers.origin !== req.protocol + '://' + req.get('host')) return res.sendStatus(403);
+            req.headers.origin !== (publicOrigin || req.protocol + '://' + req.get('host'))) return res.sendStatus(403);
         next();
     });
     add('post','/sessions',async (req,res) => {
@@ -91,7 +92,7 @@ function createApi(pool, adapters) {
         if (!user || !verify(password,user.password)) fail(401,'Неверная почта или пароль.');
         const token = randomBytes(32).toString('hex');
         await pool.query("INSERT INTO session VALUES($1,$2,now()+interval '12 hours')",[digest(token),user.id]);
-        res.cookie('lawan_session',token,{httpOnly:true,sameSite:'lax',secure:req.secure,maxAge:43200000,path:'/'}).sendStatus(204);
+        res.cookie('lawan_session',token,{httpOnly:true,sameSite:'lax',secure:securePublicOrigin || req.secure,maxAge:43200000,path:'/'}).sendStatus(204);
     });
     router.use((req,res,next) => {
         const token = /(?:^|;\s*)lawan_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];

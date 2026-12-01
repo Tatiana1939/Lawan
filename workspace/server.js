@@ -18,6 +18,11 @@ const { createAdapters, scanDeadlines, syncConnectedCalendars } = require('./int
 
 async function start() {
     if (!process.env.DATABASE_URL) throw new Error('Задайте DATABASE_URL для подключения к PostgreSQL.');
+    const publicUrl = process.env.LAWAN_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL;
+    const publicOrigin = publicUrl ? new URL(publicUrl).origin : undefined;
+    if (publicOrigin && !/^https?:\/\//.test(publicOrigin)) {
+        throw new Error('LAWAN_PUBLIC_URL должен быть HTTP(S)-адресом сайта.');
+    }
     const pool = new Pool({
         connectionString:process.env.DATABASE_URL,
         options:'-c timezone=Europe/Moscow'
@@ -32,7 +37,7 @@ async function start() {
             res.set('Content-Security-Policy',"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'");
             next();
         });
-        app.use('/api/v1',createApi(pool,adapters));
+        app.use('/api/v1',createApi(pool,adapters,publicOrigin));
         app.use(express.static(join(__dirname,'public')));
         const host=process.env.LAWAN_HOST || '127.0.0.1';
         const port=Number(process.env.PORT || 3000);
