@@ -25,6 +25,29 @@ function calendarColor(value) {
     return value.toLowerCase();
 }
 
+function decodeUpload(value, maxBytes, errorMessage) {
+    if(typeof value!=='string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) fail(400,'Файл отсутствует или имеет неверный формат.');
+    const content=Buffer.from(value,'base64');
+    if(!content.length || content.length>maxBytes || content.toString('base64')!==value) fail(400,errorMessage);
+    return content;
+}
+
+function messageAttachments(input) {
+    if(input==null) return [];
+    if(!Array.isArray(input) || input.length>10) fail(400,'К одному сообщению можно прикрепить не более 10 файлов.');
+    let total=0;
+    return input.map(file=>{
+        const name=field(file?.name,240);
+        if(/[\\/\x00-\x1f]/.test(name)) fail(400,'Недопустимое имя файла.');
+        const contentType=String(file?.type||'application/octet-stream').toLowerCase();
+        if(!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(contentType)) fail(400,'Не удалось определить тип файла.');
+        const content=decodeUpload(file?.content,10*1024*1024,'Размер одного файла не должен превышать 10 МБ.');
+        total+=content.length;
+        if(total>10*1024*1024) fail(400,'Общий размер вложений не должен превышать 10 МБ.');
+        return {name,contentType,content,size:content.length};
+    });
+}
+
 function deadlineTime(date, value) {
     if (value == null || value === '') return null;
     if (!date) fail(400,'Для времени срока укажите дату.');
@@ -92,7 +115,9 @@ function createApi(pool, adapters, publicOrigin) {
         return row;
     }
 
-    router.use(express.json({ limit:'7mb' }));
+    const parseJson=express.json({limit:'7mb'});
+    const parseChatJson=express.json({limit:'14mb'});
+    router.use((req,res,next)=>(req.method==='POST'&&/^\/conversations\/\d+\/messages$/.test(req.path)?parseChatJson:parseJson)(req,res,next));
     router.use((req,res,next) => {
         res.set('Cache-Control','no-store');
         if (!['GET','HEAD','OPTIONS'].includes(req.method) && req.headers.origin &&
@@ -145,7 +170,30 @@ function createApi(pool, adapters, publicOrigin) {
         res.clearCookie('lawan_session',{path:'/'}).sendStatus(204);
     });
     add('get','/me',(req,res)=>res.json({...req.user, integrations:Object.fromEntries(Object.entries(adapters).map(([key,value])=>[key,value?(value.mode||'stub'):'off']))}));
-    add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills FROM staff ORDER BY name'));
+    add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills,avatar IS NOT NULL AS has_avatar FROM staff ORDER BY name'));
+    add('get','/staff/:id/profile',async(req,res)=>{
+        const person=await one(pool,'SELECT id,name,role,skills,avatar IS NOT NULL AS has_avatar FROM staff WHERE id=$1',[req.params.id]);
+        if(!person) fail(404,'Сотрудник не найден.');
+        const matters=(await pool.query(`SELECT m.id,m.title,c.name AS client_name,
+            CASE WHEN m.lead_id=$1 THEN 'Руководитель дела' ELSE 'Участник команды' END AS relation
+            FROM matter m JOIN client c ON c.id=m.client_id
+            WHERE (m.lead_id=$1 OR EXISTS(SELECT 1 FROM matter_member target WHERE target.matter_id=m.id AND target.staff_id=$1))
+              AND ($2::boolean OR m.lead_id=$3 OR EXISTS(SELECT 1 FROM matter_member viewer WHERE viewer.matter_id=m.id AND viewer.staff_id=$3))
+            ORDER BY m.title`,[person.id,req.user.role==='admin',req.user.id])).rows;
+        res.json({...person,matters});
+    });
+    add('get','/staff/:id/avatar',async(req,res)=>{
+        const row=await one(pool,'SELECT avatar,avatar_type FROM staff WHERE id=$1',[req.params.id]);
+        if(!row?.avatar || !['image/jpeg','image/png','image/webp'].includes(row.avatar_type)) fail(404,'Фотография не найдена.');
+        res.set('Content-Type',row.avatar_type).set('X-Content-Type-Options','nosniff').send(row.avatar);
+    });
+    add('put','/staff/me/avatar',async(req,res)=>{
+        const type=String(req.body.type||'').toLowerCase();
+        if(!['image/jpeg','image/png','image/webp'].includes(type)) fail(400,'Фото должно быть в формате JPG, PNG или WebP.');
+        const content=decodeUpload(req.body.content,2*1024*1024,'Размер фото не должен превышать 2 МБ.');
+        await pool.query('UPDATE staff SET avatar=$2,avatar_type=$3 WHERE id=$1',[req.user.id,content,type]);
+        res.sendStatus(204);
+    });
     add('patch','/registration/:id',async(req,res)=>{
         if(req.user.role!=='lead') fail(403,'Решение принимает руководитель.');
         const status=req.body.status;
@@ -306,6 +354,7 @@ function createApi(pool, adapters, publicOrigin) {
     });
     add('get','/conversations',(req,res)=>list(res,`SELECT c.*, (SELECT count(*) FROM message x
         WHERE x.conversation_id=c.id AND x.id>cm.last_read AND x.staff_id IS DISTINCT FROM $1)::int AS unread
+        , (SELECT count(*) FROM conversation_member members WHERE members.conversation_id=c.id)::int AS member_count
         FROM conversation c JOIN conversation_member cm ON cm.conversation_id=c.id
         WHERE cm.staff_id=$1 AND (c.kind<>'task' OR EXISTS(SELECT 1 FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=c.task_id AND (t.owner_id=$1 OR m.lead_id=$1))) ORDER BY c.id DESC`,[req.user.id]));
     add('post','/conversations',async(req,res)=>{
@@ -315,33 +364,116 @@ function createApi(pool, adapters, publicOrigin) {
             if(!['direct','group','assistant'].includes(kind) || (kind==='direct' && ids.length!==1) ||
                 (kind==='group' && (ids.length<1 || ids.length>30)) || (kind==='assistant' && ids.length)) fail(400,'Проверьте тип и участников чата.');
             if(kind==='assistant' && !adapters.ai) fail(503,'Помощник отключён.');
-            const peer=kind==='direct'?await one(db,'SELECT name FROM staff WHERE id=$1',ids):null;
-            if(kind==='direct' && !peer) fail(400,'Участник не найден.');
+            if(ids.some(id=>!Number.isSafeInteger(id)||id<1)) fail(400,'Проверьте список участников.');
+            const people=ids.length?(await db.query('SELECT id,name FROM staff WHERE id=ANY($1::int[])',[ids])).rows:[];
+            if(people.length!==ids.length) fail(400,'Один или несколько участников не найдены.');
+            const peer=kind==='direct'?people[0]:null;
             const key=kind==='direct'?[req.user.id,...ids].sort((a,b)=>a-b).join(':'):kind==='assistant'?'ai:'+req.user.id:null;
+            const title=kind==='assistant'?'ИИ-помощник':kind==='direct'?peer.name:(String(req.body.title||'').trim().slice(0,120)||people.map(person=>person.name).join(', '));
             const c=await one(db,`INSERT INTO conversation(title,kind,direct_key) VALUES($1,$2,$3)
                 ON CONFLICT(direct_key) DO UPDATE SET direct_key=EXCLUDED.direct_key RETURNING *`,
-            [kind==='assistant'?'ИИ-помощник':peer?.name || field(req.body.title),kind,key]);
+            [title,kind,key]);
             for(const id of [req.user.id,...ids]) await db.query('INSERT INTO conversation_member(conversation_id,staff_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[c.id,id]);
             return c;
         });
         res.status(201).json(row);
     });
+    add('get','/conversations/:id',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const members=(await pool.query(`SELECT s.id,s.name,s.role,s.avatar IS NOT NULL AS has_avatar
+            FROM staff s JOIN conversation_member cm ON cm.staff_id=s.id WHERE cm.conversation_id=$1 ORDER BY s.name`,[c.id])).rows;
+        res.json({...c,members});
+    });
     add('get','/conversations/:id/messages',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        await list(res,`SELECT * FROM (SELECT x.*,s.name FROM message x LEFT JOIN staff s ON s.id=x.staff_id
-            WHERE conversation_id=$1 AND ($2::bigint IS NULL OR x.id<$2) ORDER BY x.id DESC LIMIT 100) recent ORDER BY id`,
-        [c.id,req.query.before || null]);
+        await list(res,`SELECT recent.*,s.name,COALESCE((SELECT json_agg(json_build_object(
+            'id',a.id,'name',a.name,'type',a.content_type,'size',a.size) ORDER BY a.id)
+            FROM message_attachment a WHERE a.message_id=recent.id),'[]'::json) AS attachments
+            FROM (SELECT x.* FROM message x WHERE x.conversation_id=$1 AND ($2::bigint IS NULL OR x.id<$2)
+            AND NOT EXISTS (SELECT 1 FROM message_hidden_for hidden WHERE hidden.message_id=x.id AND hidden.staff_id=$3)
+            ORDER BY x.id DESC LIMIT 100) recent LEFT JOIN staff s ON s.id=recent.staff_id ORDER BY recent.id`,
+        [c.id,req.query.before || null,req.user.id]);
+    });
+    add('get','/conversations/:id/messages/:messageId/readers',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        if(c.kind!=='group') fail(400,'Отметки о прочтении доступны в групповых чатах.');
+        const message=await one(pool,'SELECT id,staff_id FROM message WHERE id=$1 AND conversation_id=$2',[req.params.messageId,c.id]);
+        if(!message) fail(404,'Сообщение не найдено.');
+        const readers=(await pool.query(`SELECT s.id,s.name,s.avatar IS NOT NULL AS has_avatar,r.read_at
+            FROM message_read_receipt r JOIN staff s ON s.id=r.staff_id
+            JOIN conversation_member cm ON cm.staff_id=s.id AND cm.conversation_id=$2
+            WHERE r.message_id=$1 AND r.staff_id<>COALESCE($3,0) ORDER BY r.read_at,s.name`,
+        [message.id,c.id,message.staff_id])).rows;
+        res.json(readers);
+    });
+    add('patch','/conversations/:id/messages/:messageId',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const body=field(req.body.body,4000);
+        const row=await one(pool,`UPDATE message SET body=$3,edited_at=now()
+            WHERE id=$1 AND conversation_id=$2 AND staff_id=$4 AND deleted_at IS NULL RETURNING *`,
+        [req.params.messageId,c.id,body,req.user.id]);
+        if(!row) fail(403,'Можно редактировать только своё сообщение.');
+        res.json(row);
+    });
+    add('delete','/conversations/:id/messages/:messageId',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const scope=req.body?.scope;
+        if(!['self','everyone'].includes(scope)) fail(400,'Выберите, где удалить сообщение.');
+        await transaction(pool,async db=>{
+            const message=await one(db,'SELECT id,staff_id FROM message WHERE id=$1 AND conversation_id=$2',
+                [req.params.messageId,c.id]);
+            if(!message) fail(404,'Сообщение не найдено.');
+            if(scope==='everyone') {
+                if(Number(message.staff_id)!==req.user.id) fail(403,'У всех можно удалить только своё сообщение.');
+                await db.query('DELETE FROM message_attachment WHERE message_id=$1',[message.id]);
+                await db.query('UPDATE message SET body=$2,deleted_at=now() WHERE id=$1',[message.id,'']);
+            } else {
+                await db.query('INSERT INTO message_hidden_for(message_id,staff_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
+                    [message.id,req.user.id]);
+            }
+        });
+        res.sendStatus(204);
+    });
+    add('get','/conversations/:id/attachments/:attachmentId/content',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const row=await one(pool,`SELECT a.* FROM message_attachment a JOIN message m ON m.id=a.message_id
+            WHERE a.id=$1 AND m.conversation_id=$2`,[req.params.attachmentId,c.id]);
+        if(!row) fail(404,'Вложение не найдено.');
+        const inline=/^(image\/(jpeg|png|gif|webp)|audio\/(mpeg|mp4|ogg|wav|webm)|video\/(mp4|webm|quicktime))$/.test(row.content_type);
+        res.set('Content-Type',inline?row.content_type:'application/octet-stream')
+            .set('X-Content-Type-Options','nosniff')
+            .set('Content-Disposition',(inline?'inline':'attachment')+'; filename="'+encodeURIComponent(row.name)+'"')
+            .send(row.content);
     });
     add('put','/conversations/:id/read',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        await pool.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,COALESCE(
-            (SELECT id FROM message WHERE id=$3 AND conversation_id=$1),0))
-            WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,req.body.messageId]);
+        if(c.kind==='group') {
+            await transaction(pool,async db=>{
+                const member=await one(db,'SELECT last_read FROM conversation_member WHERE conversation_id=$1 AND staff_id=$2 FOR UPDATE',[c.id,req.user.id]);
+                const target=await one(db,'SELECT id FROM message WHERE id=$1 AND conversation_id=$2',[req.body.messageId,c.id]);
+                if(!member||!target) return;
+                await db.query(`INSERT INTO message_read_receipt(message_id,staff_id)
+                    SELECT m.id,$2 FROM message m WHERE m.conversation_id=$1 AND m.id>$3 AND m.id<=$4
+                    AND m.staff_id IS DISTINCT FROM $2 ON CONFLICT(message_id,staff_id) DO NOTHING`,
+                [c.id,req.user.id,member.last_read,target.id]);
+                await db.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,$3)
+                    WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,target.id]);
+            });
+        } else {
+            await pool.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,COALESCE(
+                (SELECT id FROM message WHERE id=$3 AND conversation_id=$1),0))
+                WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,req.body.messageId]);
+        }
         res.sendStatus(204);
     });
     add('post','/conversations/:id/messages',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        const body=field(req.body.body,4000);
+        const attachments=messageAttachments(req.body.attachments);
+        if(attachments.length && ['assistant','task'].includes(c.kind)) fail(400,'Вложения доступны в личных и групповых чатах.');
+        const body=typeof req.body.body==='string'?req.body.body.trim():'';
+        if(!body && !attachments.length) fail(400,'Напишите сообщение или прикрепите файл.');
+        if(body.length>4000) fail(400,'Сообщение должно быть не длиннее 4000 символов.');
+        if(c.kind==='assistant' && !body) fail(400,'Для ИИ-чата напишите сообщение текстом.');
         let reply=null;
         if(c.kind==='assistant'&&adapters.ai) {
             limitAssistantRequests(req.user.id);
@@ -354,8 +486,11 @@ function createApi(pool, adapters, publicOrigin) {
             reply=generated.trim();
         }
         const row=await transaction(pool,async db=>{
-            const message=await one(db,'INSERT INTO message(conversation_id,staff_id,body,reply_to) VALUES($1,$2,$3,$4) RETURNING *',
-                [c.id,req.user.id,body,req.body.replyTo || null]);
+            const replyQuote=typeof req.body.replyQuote==='string'?req.body.replyQuote.trim().slice(0,1000):null;
+            const message=await one(db,'INSERT INTO message(conversation_id,staff_id,body,reply_to,reply_quote) VALUES($1,$2,$3,$4,$5) RETURNING *',
+                [c.id,req.user.id,body,req.body.replyTo || null,replyQuote||null]);
+            for(const file of attachments) await db.query(`INSERT INTO message_attachment(message_id,name,content_type,size,content)
+                VALUES($1,$2,$3,$4,$5)`,[message.id,file.name,file.contentType,file.size,file.content]);
             if(reply) await db.query('INSERT INTO message(conversation_id,body,reply_to) VALUES($1,$2,$3)',[c.id,reply,message.id]);
             return message;
         });
