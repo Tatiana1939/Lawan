@@ -36,7 +36,7 @@ async function bootstrap(pool) {
             if(!email && !password) return;
             if(!email || !password || password.length<12) throw new Error('Для первого администратора задайте почту и пароль от 12 символов.');
             await db.query(`INSERT INTO staff(email,name,password,role)
-                SELECT $1,'Администратор Lawan',$2,'admin' WHERE NOT EXISTS (SELECT 1 FROM staff)`,
+                SELECT $1,'Анна Орлова',$2,'lead' WHERE NOT EXISTS (SELECT 1 FROM staff)`,
             [email.toLowerCase(),hash(password)]);
             return;
         }
@@ -77,7 +77,7 @@ async function bootstrap(pool) {
         ]) {
             const { rows: [client] } = await db.query('INSERT INTO client(name,category) VALUES($1,$2) RETURNING id',[name,category]);
             const { rows: [matter] } = await db.query('INSERT INTO matter(client_id,lead_id,title) VALUES($1,$2,$3) RETURNING id',[client.id,ids.lead,title]);
-            for (const id of Object.values(ids)) {
+            for (const id of [ids.lead,ids.lawyer]) {
                 await db.query('INSERT INTO matter_member VALUES($1,$2)',[matter.id,id]);
             }
             for (const [title, status, offset, priority] of tasks) {

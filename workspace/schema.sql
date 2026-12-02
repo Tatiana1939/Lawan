@@ -160,3 +160,12 @@ CREATE TABLE IF NOT EXISTS delivery_retry (
 ALTER TABLE task ADD COLUMN IF NOT EXISTS due_time time CHECK (due_time IS NULL OR due_on IS NOT NULL);
 
 ALTER TABLE task ADD COLUMN IF NOT EXISTS calendar_color text CHECK (calendar_color ~ '^#[0-9a-f]{6}$');
+
+CREATE UNIQUE INDEX IF NOT EXISTS single_leader ON staff ((role)) WHERE role='lead';
+CREATE TABLE IF NOT EXISTS registration_request (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ email text UNIQUE NOT NULL, name text NOT NULL, password text NOT NULL,
+ role text NOT NULL CHECK(role IN ('lawyer','assistant')),
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+ created_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz
+);

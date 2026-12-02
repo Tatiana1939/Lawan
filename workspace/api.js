@@ -55,7 +55,7 @@ function createApi(pool, adapters, publicOrigin) {
     }
     async function task(db, id, user, lock = false) {
         const row = await one(db, 'SELECT t.*, t.due_on::text AS due_on, m.lead_id FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=$1 AND ' +
-            scope('m', 2) + (lock ? ' FOR UPDATE OF t' : ''), [id,user.id]);
+            scope('m', 2) + ' AND (m.lead_id=$2 OR t.owner_id=$2)' + (lock ? ' FOR UPDATE OF t' : ''), [id,user.id]);
         if (!row) fail(404, 'Задача недоступна.');
         return row;
     }
@@ -74,6 +74,7 @@ function createApi(pool, adapters, publicOrigin) {
     async function insertTask(db, user, m, body) {
         const owner = Number(body.ownerId || user.id);
         if (owner !== user.id && !manager(user,m)) fail(403,'Назначение доступно руководителю дела.');
+        if(manager(user,m)) await db.query('INSERT INTO matter_member VALUES($1,$2) ON CONFLICT DO NOTHING',[m.id,owner]);
         await eligible(db,m,owner);
         const row = await one(db,`INSERT INTO task(matter_id,owner_id,title,starts_on,due_on,priority,due_time,calendar_color)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
@@ -85,8 +86,8 @@ function createApi(pool, adapters, publicOrigin) {
     async function conversation(id,user) {
         const row = await one(pool,`SELECT c.* FROM conversation c LEFT JOIN task t ON c.task_id=t.id
             LEFT JOIN matter m ON m.id=t.matter_id
-            WHERE c.id=$1 AND ((c.kind='task' AND ${scope('m',2)}) OR EXISTS (
-            SELECT 1 FROM conversation_member cm WHERE cm.conversation_id=c.id AND cm.staff_id=$2))`,[id,user.id]);
+            WHERE c.id=$1 AND ((c.kind='task' AND ${scope('m',2)} AND (m.lead_id=$2 OR t.owner_id=$2)) OR (c.kind<>'task' AND EXISTS (
+            SELECT 1 FROM conversation_member cm WHERE cm.conversation_id=c.id AND cm.staff_id=$2)))`,[id,user.id]);
         if (!row) fail(404,'Чат недоступен.');
         return row;
     }
@@ -98,10 +99,31 @@ function createApi(pool, adapters, publicOrigin) {
             req.headers.origin !== (publicOrigin || req.protocol + '://' + req.get('host'))) return res.sendStatus(403);
         next();
     });
+    add('post','/registration',async(req,res)=>{
+        const email=field(req.body.email).toLowerCase();
+        const name=field(req.body.name);
+        const password=field(req.body.password,256);
+        const role=req.body.role;
+        if(!['lawyer','assistant'].includes(role) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400,'Проверьте почту и роль.');
+        if(password.length<8) fail(400,'Пароль должен содержать не менее 8 символов.');
+        if(await one(pool,'SELECT id FROM staff WHERE email=$1',[email])) fail(409,'Аккаунт с такой почтой уже существует.');
+        if(!await one(pool,"SELECT id FROM staff WHERE role='lead'")) fail(503,'Руководитель ещё не настроен.');
+        const row=await one(pool,`INSERT INTO registration_request(email,name,password,role) VALUES($1,$2,$3,$4)
+            ON CONFLICT(email) DO NOTHING RETURNING id`,[email,name,hash(password),role]);
+        if(!row) fail(409,'Заявка с этой почтой уже существует. Проверьте её статус при входе.');
+        res.status(202).json({message:'Заявка отправлена руководителю. Дождитесь подтверждения.'});
+    });
     add('post','/sessions',async (req,res) => {
         const email = field(req.body.email).toLowerCase();
         const password = field(req.body.password,256);
         const user = await one(pool,'SELECT * FROM staff WHERE email=$1',[email]);
+        if(!user) {
+            const request=await one(pool,'SELECT password,status FROM registration_request WHERE email=$1',[email]);
+            if(request && verify(password,request.password)) {
+                if(request.status==='pending') fail(403,'Ваша заявка ожидает подтверждения руководителя.');
+                if(request.status==='rejected') fail(403,'Руководитель отклонил вашу регистрацию.');
+            }
+        }
         if (!user || !verify(password,user.password)) fail(401,'Неверная почта или пароль.');
         const token = randomBytes(32).toString('hex');
         await pool.query("INSERT INTO session VALUES($1,$2,now()+interval '12 hours')",[digest(token),user.id]);
@@ -124,19 +146,17 @@ function createApi(pool, adapters, publicOrigin) {
     });
     add('get','/me',(req,res)=>res.json({...req.user, integrations:Object.fromEntries(Object.entries(adapters).map(([key,value])=>[key,value?(value.mode||'stub'):'off']))}));
     add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills FROM staff ORDER BY name'));
-    add('post','/staff',async(req,res)=>{
-        if(req.user.role!=='admin') fail(403,'Добавлять сотрудников может администратор.');
-        const {role}=req.body;
-        const email=field(req.body.email).toLowerCase();
-        if(!['admin','lead','lawyer','assistant'].includes(role) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
-            fail(400,'Проверьте почту и роль.');
-        const password=field(req.body.password,256);
-        if(password.length<12) fail(400,'Пароль должен содержать не менее 12 символов.');
-        const skills=String(req.body.skills||'').split(',').map(value=>value.trim()).filter(Boolean).slice(0,20);
-        const row=await one(pool,`INSERT INTO staff(email,name,password,role,skills) VALUES($1,$2,$3,$4,$5)
-            ON CONFLICT(email) DO NOTHING RETURNING id,name,role`,[email,field(req.body.name),hash(password),role,skills]);
-        if(!row) fail(409,'Пользователь с такой почтой уже существует.');
-        res.status(201).json(row);
+    add('patch','/registration/:id',async(req,res)=>{
+        if(req.user.role!=='lead') fail(403,'Решение принимает руководитель.');
+        const status=req.body.status;
+        if(!['approved','rejected'].includes(status)) fail(400,'Некорректное решение.');
+        await transaction(pool,async db=>{
+            const request=await one(db,'SELECT * FROM registration_request WHERE id=$1 FOR UPDATE',[req.params.id]);
+            if(!request || request.status!=='pending') fail(409,'Заявка уже обработана.');
+            if(status==='approved') await db.query('INSERT INTO staff(email,name,password,role) VALUES($1,$2,$3,$4)',[request.email,request.name,request.password,request.role]);
+            await db.query('UPDATE registration_request SET status=$2,decided_at=now() WHERE id=$1',[request.id,status]);
+        });
+        res.sendStatus(204);
     });
     add('get','/clients',(req,res)=>list(res,`SELECT c.* FROM client c WHERE $2 OR EXISTS (
         SELECT 1 FROM matter m WHERE m.client_id=c.id AND ${scope('m',1)}) ORDER BY c.name`,
@@ -146,7 +166,7 @@ function createApi(pool, adapters, publicOrigin) {
         res.status(201).json(await one(pool,'INSERT INTO client(name,category,contact) VALUES($1,$2,$3) RETURNING *',
             [field(req.body.name),String(req.body.category||'').slice(0,200),String(req.body.contact||'').slice(0,500)]));
     });
-    add('get','/matters',(req,res)=>list(res,`SELECT m.*,c.name AS client_name,s.name AS lead_name
+    add('get','/matters',(req,res)=>list(res,`SELECT m.*,c.name AS client_name,s.name AS lead_name, (SELECT string_agg(DISTINCT worker.name, ', ' ORDER BY worker.name) FROM staff worker JOIN matter_member mm ON mm.staff_id=worker.id WHERE mm.matter_id=m.id AND worker.role IN ('lawyer','assistant')) AS responsible_names
         FROM matter m JOIN client c ON c.id=m.client_id JOIN staff s ON s.id=m.lead_id
         WHERE ${scope('m',1)} ORDER BY m.id`,[req.user.id]));
     add('post','/matters',async(req,res)=>{
@@ -177,7 +197,7 @@ function createApi(pool, adapters, publicOrigin) {
     add('get','/tasks',(req,res)=>list(res,`SELECT t.*,t.starts_on::text AS starts_on,t.due_on::text AS due_on,
         m.title AS matter_title,c.name AS client_name,s.name AS owner_name,m.lead_id
         FROM task t JOIN matter m ON m.id=t.matter_id JOIN client c ON c.id=m.client_id JOIN staff s ON s.id=t.owner_id
-        WHERE ${scope('m',1)} ORDER BY t.id`,[req.user.id]));
+        WHERE ${scope('m',1)} AND (m.lead_id=$1 OR t.owner_id=$1) ORDER BY t.id`,[req.user.id]));
     add('post','/tasks',async(req,res)=>{
         const row=await transaction(pool,async db=>insertTask(db,req.user,await matter(db,req.body.matterId,req.user),req.body));
         res.status(201).json(row);
@@ -189,6 +209,7 @@ function createApi(pool, adapters, publicOrigin) {
             const owner=Number(req.body.ownerId ?? old.owner_id);
             if (!manager(req.user,old) && (old.owner_id !== req.user.id || owner !== old.owner_id)) fail(403,'Нет доступа к изменению задачи.');
             const m=await matter(db,old.matter_id,req.user);
+            if(manager(req.user,m)) await db.query('INSERT INTO matter_member VALUES($1,$2) ON CONFLICT DO NOTHING',[m.id,owner]);
             await eligible(db,m,owner);
             const date=Object.hasOwn(req.body,'dueOn') ? req.body.dueOn || null : old.due_on;
             const time=Object.hasOwn(req.body,'dueTime') ? deadlineTime(date,req.body.dueTime) : date ? old.due_time : null;
@@ -286,7 +307,7 @@ function createApi(pool, adapters, publicOrigin) {
     add('get','/conversations',(req,res)=>list(res,`SELECT c.*, (SELECT count(*) FROM message x
         WHERE x.conversation_id=c.id AND x.id>cm.last_read AND x.staff_id IS DISTINCT FROM $1)::int AS unread
         FROM conversation c JOIN conversation_member cm ON cm.conversation_id=c.id
-        WHERE cm.staff_id=$1 ORDER BY c.id DESC`,[req.user.id]));
+        WHERE cm.staff_id=$1 AND (c.kind<>'task' OR EXISTS(SELECT 1 FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=c.task_id AND (t.owner_id=$1 OR m.lead_id=$1))) ORDER BY c.id DESC`,[req.user.id]));
     add('post','/conversations',async(req,res)=>{
         const row=await transaction(pool,async db=>{
             const {kind}=req.body;
@@ -492,10 +513,16 @@ function createApi(pool, adapters, publicOrigin) {
             ON CONFLICT(staff_id) DO UPDATE SET email=EXCLUDED.email,push=EXCLUDED.push`,[req.user.id,email,push]);
         res.sendStatus(204);
     });
-    add('get','/notifications',(req,res)=>list(res,`SELECT n.*,t.title FROM notification n JOIN task t ON t.id=n.task_id
+    add('get','/notifications',async(req,res)=>{
+        const {rows}=await pool.query(`SELECT n.*,t.title FROM notification n JOIN task t ON t.id=n.task_id
         JOIN matter m ON m.id=t.matter_id WHERE n.staff_id=$1 AND ${scope('m',1)}
-        AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision))
-        ORDER BY n.id DESC LIMIT 100`,[req.user.id]));
+        AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision)) ORDER BY n.id DESC LIMIT 100`,[req.user.id]);
+        if(req.user.role==='lead') {
+            const requests=await pool.query("SELECT id,name,email,role,status,created_at,decided_at AS read_at,'registration' AS kind FROM registration_request ORDER BY id DESC");
+            rows.unshift(...requests.rows);
+        }
+        res.json(rows);
+    });
     add('patch','/notifications/:id',async(req,res)=>{
         await pool.query('UPDATE notification SET read_at=now() WHERE id=$1 AND staff_id=$2',[req.params.id,req.user.id]);
         res.sendStatus(204);

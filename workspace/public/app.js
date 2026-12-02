@@ -116,14 +116,15 @@ function shell(content) {
         '<a class="bell" href="#notifications" aria-label="Уведомления'+(count?', непрочитанных: '+count:'')+'">'+icon('notifications')+(count?'<span>'+count+'</span>':'')+'</a></div></header>'+
         '<main>'+content+'</main></div></div>';
 }
-function login() {
+function login(register=false) {
     document.querySelector('.ai-widget')?.remove();
     app.innerHTML='<main class="login"><form><div class="brand"><img class="logo" src="/lawan-mark.svg" alt="" width="40" height="40">Lawan</div><h1>Рабочее пространство</h1><p>Войдите, чтобы открыть дела и задачи команды.</p>'+
-        input('Почта','email','email')+input('Пароль','password','password')+'<button class="primary" type="submit">Войти</button></form></main>';
+        (register?input('Имя','name'):'')+input('Почта','email','email')+input('Пароль','password','password')+(register?select('Роль','role','<option value="lawyer">Юрист</option><option value="assistant">Ассистент</option>'):'')+'<p class="registration-status" role="status"></p><button class="primary" type="submit">'+(register?'Зарегистрироваться':'Войти')+'</button><button type="button" class="registration-switch">'+(register?'Вернуться ко входу':'Регистрация')+'</button></form></main>';
+    app.querySelector('.registration-switch').onclick=()=>login(!register);
     const loginForm = app.querySelector('form');
     const submit = loginForm.querySelector('button[type="submit"]');
     loginForm.elements.email.autocomplete = 'username';
-    loginForm.elements.password.autocomplete = 'current-password';
+    loginForm.elements.password.autocomplete = register?'new-password':'current-password';
     loginForm.elements.email.focus();
 
     loginForm.onkeydown = event => {
@@ -136,12 +137,19 @@ function login() {
         if (submit.disabled) return;
         submit.disabled = true;
         try {
-            await api('/sessions','POST',Object.fromEntries(new FormData(loginForm)));
+            const values=Object.fromEntries(new FormData(loginForm));
+            if(register) {
+                const result=await api('/registration','POST',values);
+                login();
+                app.querySelector('.registration-status').textContent=result.message;
+                return;
+            }
+            await api('/sessions','POST',values);
             state.user = await api('/me');
             await refresh();
             await render();
         } catch (error) {
-            showError(error);
+            loginForm.querySelector('.registration-status').textContent=error.message;
         } finally {
             submit.disabled = false;
         }
@@ -370,13 +378,13 @@ function clientsPage() {
     }
     return btn('Все клиенты','clients')+detailHeading(esc(client.name),esc([client.category,client.contact].filter(Boolean).join(' · ')),
         mayOpen()?btn('+ Дело','new-matter',true):'')+
-        '<div class="table"><div class="filter"><strong>Дела клиента</strong></div>'+state.matters.filter(m=>m.client_id===client.id).map(m=>'<div class="row"><button class="task-title" data-action="matter" data-id="'+m.id+'">'+esc(m.title)+'</button><span>'+esc(m.lead_name)+'</span></div>').join('')+'</div>';
+        '<div class="table"><div class="filter"><strong>Дела клиента</strong></div>'+state.matters.filter(m=>m.client_id===client.id).map(m=>'<div class="row"><button class="task-title" data-action="matter" data-id="'+m.id+'">'+esc(m.title)+'</button><span>'+esc(m.responsible_names||m.lead_name)+'</span></div>').join('')+'</div>';
 }
 async function matterPage() {
     const m=state.matters.find(row=>row.id===state.matterId);
     if(!m) return clientsPage();
     const [artifacts,team,documents]=await Promise.all([api('/matters/'+m.id+'/ai'),api('/matters/'+m.id+'/team'),api('/documents')]);
-    return btn('К клиенту','client',false,m.client_id)+detailHeading(esc(m.title),esc(m.client_name+' · '+m.lead_name),
+    return btn('К клиенту','client',false,m.client_id)+detailHeading(esc(m.title),esc(m.client_name+' · Ведёт: '+(m.responsible_names||m.lead_name)),
         manage(m)?btn('+ Участник','team',false,m.id):'')+
         (m.description?'<p>'+esc(m.description)+'</p>':'')+'<div class="detail-grid"><section class="table panel"><h2>Задачи</h2>'+
         (state.tasks.filter(t=>t.matter_id===m.id).map(taskCard).join('')||empty('Нет задач.'))+
@@ -430,7 +438,7 @@ function directName(c) {
 function notificationsPage() {
     const kinds={assigned:'Вам назначена задача',due:'Приближается срок',overdue:'Задача просрочена'};
     return '<div class="table">'+
-        (state.notifications.map(n=>'<div class="row'+(n.read_at?'':' notification-unread')+'"><div>'+(n.read_at?'':'<span class="unread-label">Новое</span>')+'<strong>'+kinds[n.kind]+'</strong><small>'+esc(n.title)+'</small></div><div class="segments">'+
+        (state.notifications.map(n=>n.kind==='registration'?'<div class="row'+(n.read_at?'':' notification-unread')+'"><div><strong>Заявка на регистрацию</strong><small>'+esc(n.name)+' · '+esc(n.email)+' · '+esc(roles[n.role])+'</small></div><div class="segments">'+(n.status==='pending'?btn('Подтвердить','approve-registration',true,n.id)+btn('Отклонить','reject-registration',false,n.id):esc(n.status==='approved'?'Подтверждена':'Отклонена'))+'</div></div>':'<div class="row'+(n.read_at?'':' notification-unread')+'"><div>'+(n.read_at?'':'<span class="unread-label">Новое</span>')+'<strong>'+kinds[n.kind]+'</strong><small>'+esc(n.title)+'</small></div><div class="segments">'+
         btn('Открыть','task',false,n.task_id)+(n.read_at?'':btn('Отметить прочитанным','read',false,n.id))+'</div></div>').join('')||empty('Нет уведомлений.'))+'</div>';
 }
 async function settingsPage() {
@@ -451,7 +459,7 @@ async function settingsPage() {
         Object.entries(state.user.integrations).map(([key,value])=>'<div class="row"><span>'+names[key]+'</span><span class="chip">'+(value==='stub'?'Локальный режим':value==='live'?'Внешний сервис':'Отключено')+'</span></div>').join('')+'</div>'+calendarControls+
         '<section class="table panel calendar-settings"><h2>Каналы уведомлений</h2>'+
         '<div class="row"><span>Email · '+(prefs.email?'Включено':'Выключено')+'</span><span>Push · '+(prefs.push?'Включено':'Выключено')+'</span>'+btn('Изменить','notification-prefs')+'</div></section>'+
-        (state.user.role==='admin'?'<section class="table panel calendar-settings"><h2>Сотрудники</h2>'+btn('+ Сотрудник','new-staff',true)+
+        (state.user.role==='lead'?'<section class="table panel calendar-settings"><h2>Сотрудники</h2>'+
         state.staff.map(s=>'<div class="row"><strong>'+esc(s.name)+'</strong><span>'+roles[s.role]+'</span></div>').join('')+'</section>':'');
 }
 let renderGeneration=0;
@@ -564,7 +572,7 @@ const actions={
     'new-task':(time='')=>{
         requireMatters();
         form('Новая задача',input('Название','title')+select('Дело','matterId',options(state.matters,m=>m.title,(nav()==='calendar'?calendarMatter():state.boardMatterId||state.matterId)))+
-            input('Начало','startsOn','date','',false)+input('Срок','dueOn','date',nav()==='calendar'?iso(state.day):'',false)+input('Время срока (МСК)','dueTime','time',time,false)+fillPicker(null)+
+            (state.user.role==='lead'?select('Исполнитель','ownerId',options(state.staff.filter(s=>s.role!=='admin'),s=>s.name,state.user.id)):'')+input('Начало','startsOn','date','',false)+input('Срок','dueOn','date',nav()==='calendar'?iso(state.day):'',false)+input('Время срока (МСК)','dueTime','time',time,false)+fillPicker(null)+
             select('Приоритет','priority','<option value="normal">Обычный</option><option value="high">Высокий</option>'),
         async values=>{await api('/tasks','POST',values);await done();},'Создать');
     },
@@ -693,6 +701,8 @@ const actions={
         form.elements.body.placeholder='Ответ на сообщение '+id;
         form.elements.body.focus();
     },
+    'approve-registration':async id=>{await api('/registration/'+id,'PATCH',{status:'approved'});await done();},
+    'reject-registration':async id=>{await api('/registration/'+id,'PATCH',{status:'rejected'});await done();},
     read:async id=>{await api('/notifications/'+id,'PATCH',{});await done();}
 };
 function shift(amount) {
@@ -912,6 +922,18 @@ setInterval(async()=>{
     if(!state.user || document.hidden || polling) return;
     polling=true;
     try {
+        if(state.user.role==='lead') {
+            const notifications=await api('/notifications');
+            if(JSON.stringify(notifications)!==JSON.stringify(state.notifications)) {
+                state.notifications=notifications;
+                if(nav()==='notifications' && !dialog.open) await render();
+                else {
+                    const count=notifications.filter(n=>!n.read_at).length;
+                    const bell=app.querySelector('.bell');
+                    if(bell) {bell.innerHTML=icon('notifications')+(count?'<span>'+count+'</span>':'');bell.setAttribute('aria-label','Уведомления'+(count?', непрочитанных: '+count:''));}
+                }
+            }
+        }
         const compose=document.querySelector('.ai-widget .ai-widget-panel:not([hidden]) .compose') ||
             document.querySelector('dialog[open] .compose') || app.querySelector('.compose');
         if(!compose||!compose.offsetParent) return;

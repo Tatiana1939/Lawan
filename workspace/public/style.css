@@ -1715,3 +1715,34 @@ dialog::backdrop {
     transition: none;
   }
 }
+
+.login .registration-switch {
+  width: 100%;
+  padding: 12px 20px;
+  margin-top: 8px;
+  background: transparent;
+  border: 1px solid #b8b0d0;
+  border-radius: 12px;
+  color: #75638f;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.login .registration-switch:hover {
+  background: #f1edf7;
+  border-color: #8b78a5;
+  color: #59476f;
+  transform: translateY(-1px);
+}
+
+.login .registration-switch:active {
+  transform: translateY(0);
+}
+
+.login .registration-switch:focus-visible {
+  outline: 2px solid #8b78a5;
+  outline-offset: 3px;
+}
