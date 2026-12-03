@@ -24,12 +24,26 @@ function required(env, keys) {
     if(missing.length) throw new Error('Настройте ' + missing.join(', '));
 }
 
-function gigaRequest(urlString,{method='GET',headers={},body}={}) {
+function gigaTrustedCertificates(env) {
+    if (env.GIGACHAT_CA_PEM_BASE64) {
+        const pem = Buffer.from(env.GIGACHAT_CA_PEM_BASE64, 'base64').toString('utf8');
+        try {
+            new crypto.X509Certificate(pem);
+        } catch {
+            throw new Error('GIGACHAT_CA_PEM_BASE64 должен содержать PEM-сертификат в Base64.');
+        }
+        return [...tls.rootCertificates, pem];
+    }
+    const cert = path.join(__dirname, '..', 'certs', 'russian_trusted_root_ca.pem');
+    return fs.existsSync(cert)
+        ? [...tls.rootCertificates, fs.readFileSync(cert, 'utf8')]
+        : tls.rootCertificates;
+}
+
+function gigaRequest(urlString,{method='GET',headers={},body,ca}={}) {
     return new Promise((resolve,reject)=>{
         const url=new URL(urlString);
-        const options={method,headers,hostname:url.hostname,port:url.port||443,path:url.pathname+url.search,ca:tls.rootCertificates};
-        const cert=path.join(__dirname,'..','certs','russian_trusted_root_ca.pem');
-        if(fs.existsSync(cert)) options.ca=[...tls.rootCertificates,fs.readFileSync(cert,'utf8')];
+        const options={method,headers,hostname:url.hostname,port:url.port||443,path:url.pathname+url.search,ca};
         const req=https.request(options,response=>{
             let raw='';
             response.setEncoding('utf8');
@@ -45,6 +59,7 @@ function gigaRequest(urlString,{method='GET',headers={},body}={}) {
 
 function gigaReply(env) {
     required(env,['GIGACHAT_CREDENTIALS']);
+    const ca = gigaTrustedCertificates(env);
     const authUrl=env.GIGACHAT_AUTH_URL||'https://ngw.devices.sberbank.ru:9443/api/v2/oauth';
     const apiUrl=(env.GIGACHAT_API_URL||'https://api.giga.chat/v1').replace(/\/$/,'');
     const model=env.GIGACHAT_MODEL||'GigaChat-2';
@@ -52,7 +67,7 @@ function gigaReply(env) {
     let token=null,expiresAt=0;
     async function accessToken() {
         if(token&&Date.now()<expiresAt-60_000) return token;
-        const response=await gigaRequest(authUrl,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json',RqUID:crypto.randomUUID(),Authorization:'Basic '+env.GIGACHAT_CREDENTIALS},body:'scope='+encodeURIComponent(scope)});
+        const response=await gigaRequest(authUrl,{ca,method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json',RqUID:crypto.randomUUID(),Authorization:'Basic '+env.GIGACHAT_CREDENTIALS},body:'scope='+encodeURIComponent(scope)});
         if(response.status!==200||!response.json.access_token) throw new Error('GigaChat не авторизовал запрос. Проверьте настройки API.');
         token=response.json.access_token;
         expiresAt=Number(response.json.expires_at)||Date.now()+25*60_000;
@@ -63,7 +78,7 @@ function gigaReply(env) {
             ...history.filter(item=>['user','assistant'].includes(item.role)&&typeof item.content==='string').slice(-20).map(item=>({role:item.role,content:item.content.slice(0,4000)})),
             {role:'user',content:message}];
         let bearer=await accessToken();
-        const send=()=>gigaRequest(apiUrl+'/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json',Authorization:'Bearer '+bearer},body:JSON.stringify({model,messages,max_tokens:1500,temperature:0.4})});
+        const send=()=>gigaRequest(apiUrl+'/chat/completions',{ca,method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json',Authorization:'Bearer '+bearer},body:JSON.stringify({model,messages,max_tokens:1500,temperature:0.4})});
         let response=await send();
         if(response.status===401){token=null;expiresAt=0;bearer=await accessToken();response=await send();}
         if(response.status!==200) throw new Error(response.status===402||response.status===429?'Лимит запросов GigaChat исчерпан.':'GigaChat вернул ошибку HTTP '+response.status+'.');
