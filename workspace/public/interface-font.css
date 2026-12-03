@@ -1,0 +1,70 @@
+@font-face {
+  font-family: "Days One";
+  src: url("./fonts/days-one/DaysOne-Regular.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+:root,
+body,
+button,
+input,
+textarea,
+select {
+  font-family: Arial, sans-serif;
+}
+
+h2,
+h3,
+strong,
+b,
+.overdue,
+.task-title,
+#board-filter,
+.stats span,
+.planner-main > p,
+.planner-side summary,
+.agenda-date > button,
+.planner button[data-action="task"],
+
+.conversation,
+.row a[href*="/documents/"] {
+  font-family: "Days One", Arial, sans-serif;
+  font-weight: 400;
+}
+
+.brand,
+.brand-name,
+.top h1,
+.page-head h2,
+.login h1,
+.sidebar nav a,
+.switcher > .secondary {
+  font-family: "Unbounded", Arial, sans-serif;
+}
+
+/* «К выполнению», «В работе», «Готово» */
+.board .lane h2 {
+  font-size: 15px;
+  color: var(--ink);
+}
+
+/* Названия задач и дел в списках и карточках */
+.task-title {
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.task-card > p {
+  font-size: 15px;
+  color: var(--muted);
+}
+
+/* Название месяца в календаре */
+.planner .toolbar strong,
+.mini-heading strong,
+.mini-month > strong {
+  font-size: 14px;
+  color: var(--ink);
+}

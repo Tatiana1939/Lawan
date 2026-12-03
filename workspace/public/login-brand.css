@@ -1,0 +1,21 @@
+@font-face {
+  font-family: "Unbounded";
+  src: url("./fonts/Unbounded.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+.brand,
+.brand-name {
+  font-family: "Unbounded", sans-serif;
+  font-weight: 400;
+}
+
+.login {
+  background-color: #fff;
+  background-image: url("./images/lawan-veil.png");
+  background-position: right bottom;
+  background-repeat: no-repeat;
+  background-size: cover;
+}
