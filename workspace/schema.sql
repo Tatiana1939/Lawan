@@ -169,3 +169,5 @@ CREATE TABLE IF NOT EXISTS registration_request (
  status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
  created_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz
 );
+
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS avatar bytea;

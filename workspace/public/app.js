@@ -94,27 +94,278 @@ const textarea = (label,name) => '<label>'+label+'<textarea name="'+name+'" rows
 function detailHeading(title, description, action) {
     return '<header class="page-head"><div><h2>'+title+'</h2><p>'+description+'</p></div>'+action+'</header>';
 }
+function profileAvatar() {
+    return '<span class="avatar profile-avatar">' +
+        (state.user.has_avatar
+            ? '<img alt="" src="/api/v1/me/avatar?v=' + Date.now() + '">'
+            : esc(initials(state.user.name))) +
+        '</span>';
+}
+
+async function profileImage(file) {
+    if (
+        file.size > 5 * 1024 * 1024 ||
+        !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+    ) {
+        throw new Error('Выберите PNG, JPEG или WebP до 5 МБ.');
+    }
+
+    const image = await createImageBitmap(file);
+
+    try {
+        const canvas = document.createElement('canvas');
+
+        canvas.width = 256;
+        canvas.height = 256;
+
+        const side = Math.min(image.width, image.height);
+
+        canvas.getContext('2d').drawImage(
+            image,
+            (image.width - side) / 2,
+            (image.height - side) / 2,
+            side,
+            side,
+            0,
+            0,
+            256,
+            256
+        );
+
+        return canvas.toDataURL('image/png').split(',')[1];
+
+    } finally {
+        image.close();
+    }
+}
+
+function openProfile() {
+    form(
+        'Мой профиль',
+
+        '<div class="profile-preview">' +
+            profileAvatar() +
+        '</div>' +
+
+        input(
+            'Имя и фамилия',
+            'name',
+            'text',
+            state.user.name
+        ) +
+
+        input(
+            'Электронная почта',
+            'email',
+            'email',
+            state.user.email
+        ) +
+
+        '<label>Фото профиля' +
+            '<input type="file" name="avatarFile" ' +
+            'accept="image/png,image/jpeg,image/webp">' +
+        '</label>' +
+
+        '<label class="profile-remove">' +
+            '<input type="checkbox" name="removeAvatar">' +
+            ' Удалить фото' +
+        '</label>' +
+
+        '<hr>' +
+
+        '<p class="muted">' +
+            'Для смены почты или пароля введите текущий пароль.' +
+        '</p>' +
+
+        '<label>Текущий пароль' +
+            '<input name="currentPassword" ' +
+            'type="password" autocomplete="current-password">' +
+        '</label>' +
+
+        '<label>Новый пароль (от 12 символов)' +
+            '<input name="newPassword" ' +
+            'type="password" autocomplete="new-password">' +
+        '</label>' +
+
+        '<label>Повторите новый пароль' +
+            '<input name="confirmPassword" ' +
+            'type="password" autocomplete="new-password">' +
+        '</label>',
+
+        async (values, node) => {
+            if (values.newPassword !== values.confirmPassword) {
+                throw new Error('Новые пароли не совпадают.');
+            }
+
+            const body = {
+                name: values.name,
+                email: values.email,
+                currentPassword: values.currentPassword,
+                newPassword: values.newPassword
+            };
+
+            const file = node.elements.avatarFile.files[0];
+
+            if (file && node.elements.removeAvatar.checked) {
+                throw new Error(
+                    'Выберите загрузку или удаление фото.'
+                );
+            }
+
+            if (file) {
+                body.avatar = await profileImage(file);
+            } else if (node.elements.removeAvatar.checked) {
+                body.avatar = null;
+            }
+
+            await api('/me', 'PATCH', body);
+
+            state.user = await api('/me');
+
+            await done();
+
+            showError(new Error('Профиль сохранён.'));
+        }
+    );
+}
+
 function shell(content) {
-    const page=nav();
-    const count=state.notifications.filter(row=>!row.read_at).length;
-    const actions={
-        tasks:btn('+ Новая задача','new-task',true),
-        calendar:btn('+ Событие','new-event',true),
-        documents:btn('+ Загрузить','upload',true),
-        chats:btn('+ Новый чат','new-chat',true),
-        clients:mayOpen() && !state.clients.some(c=>c.id===state.clientId) && !state.matterId ? btn('+ Клиент','new-client',true) : ''
+    const page = nav();
+
+    const count = state.notifications.filter(
+        row => !row.read_at
+    ).length;
+
+    const actions = {
+        tasks: btn('+ Новая задача', 'new-task', true),
+        calendar: btn('+ Событие', 'new-event', true),
+        documents: btn('+ Загрузить', 'upload', true),
+        chats: btn('+ Новый чат', 'new-chat', true),
+
+        clients:
+            mayOpen() &&
+            !state.clients.some(c => c.id === state.clientId) &&
+            !state.matterId
+                ? btn('+ Клиент', 'new-client', true)
+                : ''
     };
-    const toggleLabel=railCompact?'Развернуть меню':'Свернуть меню';
-    const link=name=>'<a class="'+(page===name?'selected':'')+'" href="#'+name+'" title="'+labels[name]+'" aria-label="'+labels[name]+(name==='notifications' && count?', непрочитанных: '+count:'')+'"'+
-        (page===name?' aria-current="page"':'')+'>'+icon(name)+'<span class="nav-text">'+labels[name]+'</span>'+
-        (name==='notifications'&&count?'<span class="nav-count">'+count+'</span>':'')+'</a>';
-    app.innerHTML='<div class="layout '+(railCompact?'compact ':'')+(page==='chats'?'chat-workspace':'')+'"><aside class="sidebar"><a class="brand" href="#tasks" aria-label="Lawan" title="Lawan"><img class="logo" src="/lawan-mark.svg" alt="" width="40" height="40"><span class="nav-text">Lawan</span></a>'+
-        '<button class="nav-toggle" type="button" data-action="toggle-nav" aria-controls="app-navigation" aria-expanded="'+(!railCompact)+'" aria-label="'+toggleLabel+'" title="'+toggleLabel+'">'+icon('menu')+'</button>'+
-        '<nav id="app-navigation" aria-label="Основная навигация">'+Object.keys(labels).map(link).join('')+'</nav>'+
-        '<div class="profile"><span class="avatar">'+esc(initials(state.user.name))+'</span><div><strong>'+esc(state.user.name)+'</strong><small>'+roles[state.user.role]+'</small></div><button type="button" aria-label="Выйти" title="Выйти" class="icon" data-action="logout">↪</button></div></aside>'+
-        '<div class="stage"><header class="top"><h1>'+labels[page]+'</h1><div class="segments">'+(actions[page]||'')+
-        '<a class="bell" href="#notifications" aria-label="Уведомления'+(count?', непрочитанных: '+count:'')+'">'+icon('notifications')+(count?'<span>'+count+'</span>':'')+'</a></div></header>'+
-        '<main>'+content+'</main></div></div>';
+
+    const toggleLabel = railCompact
+        ? 'Развернуть меню'
+        : 'Свернуть меню';
+
+    const link = name =>
+        '<a class="' +
+        (page === name ? 'selected' : '') +
+        '" href="#' + name +
+        '" title="' + labels[name] +
+        '" aria-label="' + labels[name] +
+
+        (name === 'notifications' && count
+            ? ', непрочитанных: ' + count
+            : '') +
+
+        '"' +
+
+        (page === name ? ' aria-current="page"' : '') +
+
+        '>' +
+
+        icon(name) +
+
+        '<span class="nav-text">' +
+            labels[name] +
+        '</span>' +
+
+        (name === 'notifications' && count
+            ? '<span class="nav-count">' + count + '</span>'
+            : '') +
+
+        '</a>';
+
+    app.innerHTML =
+        '<div class="layout ' +
+
+        (railCompact ? 'compact ' : '') +
+
+        (page === 'chats' ? 'chat-workspace' : '') +
+
+        '"><aside class="sidebar">' +
+
+        '<a class="brand" href="#tasks" ' +
+        'aria-label="Lawan" title="Lawan">' +
+
+        '<img class="logo" src="/lawan-mark.svg" ' +
+        'alt="" width="40" height="40">' +
+
+        '<span class="nav-text">Lawan</span></a>' +
+
+        '<button class="nav-toggle" type="button" ' +
+        'data-action="toggle-nav" ' +
+        'aria-controls="app-navigation" ' +
+        'aria-expanded="' + (!railCompact) + '" ' +
+        'aria-label="' + toggleLabel + '" ' +
+        'title="' + toggleLabel + '">' +
+
+        icon('menu') +
+
+        '</button>' +
+
+        '<nav id="app-navigation" ' +
+        'aria-label="Основная навигация">' +
+
+        Object.keys(labels).map(link).join('') +
+
+        '</nav>' +
+
+        '<div class="profile">' +
+
+        '<button type="button" class="profile-open" ' +
+        'data-action="profile" title="Мой профиль" ' +
+        'aria-label="Мой профиль">' +
+
+        profileAvatar() +
+
+        '<span class="profile-text">' +
+
+        '<strong>' + esc(state.user.name) + '</strong>' +
+
+        '<small>' + roles[state.user.role] + '</small>' +
+
+        '</span></button>' +
+
+        '<button type="button" aria-label="Выйти" ' +
+        'title="Выйти" class="icon" ' +
+        'data-action="logout">↪</button>' +
+
+        '</div></aside>' +
+
+        '<div class="stage">' +
+
+        '<header class="top">' +
+
+        '<h1>' + labels[page] + '</h1>' +
+
+        '<div class="segments">' +
+
+        (actions[page] || '') +
+
+        '<a class="bell" href="#notifications" ' +
+        'aria-label="Уведомления' +
+
+        (count ? ', непрочитанных: ' + count : '') +
+
+        '">' +
+
+        icon('notifications') +
+
+        (count ? '<span>' + count + '</span>' : '') +
+
+        '</a></div></header>' +
+
+        '<main>' + content + '</main>' +
+
+        '</div></div>';
 }
 function login(register=false) {
     document.querySelector('.ai-widget')?.remove();
@@ -539,6 +790,7 @@ async function showTask(id) {
         '<h2>История</h2>'+activity.map(a=>'<p>'+esc(a.name)+' · '+dateLabel(a.created_at)+' · '+esc(lanes[a.snapshot.status])+'</p>').join('')+'</section>');
 }
 const actions={
+    profile:openProfile,
     'toggle-nav':()=>setRailCompact(!railCompact),
     close:()=>dialog.close(),
     logout:async()=>{await api('/sessions/current','DELETE');location.reload();},

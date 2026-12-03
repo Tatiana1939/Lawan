@@ -133,7 +133,7 @@ function createApi(pool, adapters, publicOrigin) {
         const token = /(?:^|;\s*)lawan_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
         if (!token) return res.sendStatus(401);
         req.sessionToken = digest(token);
-        one(pool,`SELECT s.id,s.name,s.role,s.email FROM session x JOIN staff s ON s.id=x.staff_id
+        one(pool,`SELECT s.id,s.name,s.role,s.email,(s.avatar IS NOT NULL) AS has_avatar FROM session x JOIN staff s ON s.id=x.staff_id
             WHERE x.token=$1 AND x.expires_at>now()`,[req.sessionToken]).then(user => {
             if (!user) return res.sendStatus(401);
             req.user=user;
@@ -145,6 +145,46 @@ function createApi(pool, adapters, publicOrigin) {
         res.clearCookie('lawan_session',{path:'/'}).sendStatus(204);
     });
     add('get','/me',(req,res)=>res.json({...req.user, integrations:Object.fromEntries(Object.entries(adapters).map(([key,value])=>[key,value?(value.mode||'stub'):'off']))}));
+    const profileAttempts = new Map();
+    add('get','/me/avatar',async(req,res)=>{
+        const row=await one(pool,'SELECT avatar FROM staff WHERE id=$1',[req.user.id]);
+        if(!row?.avatar) return res.sendStatus(404);
+        res.type('image/png').send(row.avatar);
+    });
+    add('patch','/me',async(req,res)=>{
+        const body=req.body;
+        const name=field(body.name,200), email=field(body.email,200).toLowerCase();
+        if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400,'Проверьте почту.');
+        const newPassword=body.newPassword ? field(body.newPassword,256) : '';
+        if(newPassword && newPassword.length<12) fail(400,'Новый пароль — не менее 12 символов.');
+        let avatar;
+        if(body.avatar===null) avatar=null;
+        else if(body.avatar!==undefined) {
+            if(typeof body.avatar!=='string' || body.avatar.length>700000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.avatar)) fail(400,'Некорректный аватар.');
+            avatar=Buffer.from(body.avatar,'base64');
+            if(avatar.length>512000 || avatar.length<33 || avatar.subarray(0,8).toString('hex')!=='89504e470d0a1a0a' || avatar.toString('ascii',12,16)!=='IHDR' || avatar.readUInt32BE(16)>512 || avatar.readUInt32BE(20)>512 || !avatar.readUInt32BE(16) || !avatar.readUInt32BE(20)) fail(400,'Выберите корректное изображение.');
+        }
+        try {
+            await transaction(pool,async db=>{
+                const row=await one(db,'SELECT email,password FROM staff WHERE id=$1 FOR UPDATE',[req.user.id]);
+                if(!row) fail(401,'Войдите снова.');
+                const sensitive=email!==row.email || !!newPassword;
+                if(sensitive) {
+                    const now=Date.now();
+                    for(const [id,v] of profileAttempts) if(now-v.start>=600000) profileAttempts.delete(id);
+                    const attempts=profileAttempts.get(req.user.id)||{start:now,count:0};
+                    if(attempts.count>=5) fail(429,'Повторите попытку через 10 минут.');
+                    attempts.count++;profileAttempts.set(req.user.id,attempts);
+                    if(!verify(field(body.currentPassword,256),row.password)) fail(403,'Неверный текущий пароль.');
+                    profileAttempts.delete(req.user.id);
+                }
+                await db.query('UPDATE staff SET name=$1,email=$2,password=$3 WHERE id=$4',[name,email,newPassword?hash(newPassword):row.password,req.user.id]);
+                if(avatar!==undefined) await db.query('UPDATE staff SET avatar=$1 WHERE id=$2',[avatar,req.user.id]);
+                if(sensitive) await db.query('DELETE FROM session WHERE staff_id=$1 AND token<>$2',[req.user.id,req.sessionToken]);
+            });
+        } catch(error) {if(error.code==='23505') fail(409,'Эта почта уже используется.');throw error;}
+        res.sendStatus(204);
+    });
     add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills FROM staff ORDER BY name'));
     add('patch','/registration/:id',async(req,res)=>{
         if(req.user.role!=='lead') fail(403,'Решение принимает руководитель.');

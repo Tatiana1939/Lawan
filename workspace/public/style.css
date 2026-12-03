@@ -1746,3 +1746,15 @@ dialog::backdrop {
   outline: 2px solid #8b78a5;
   outline-offset: 3px;
 }
+/* Personal profile */
+.profile-open { display:flex; align-items:center; gap:9px; min-width:0; background:transparent; color:inherit; border:0; padding:0; text-align:left; cursor:pointer; }
+.profile-text { display:grid; min-width:0; }
+.profile-text strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.profile-avatar { overflow:hidden; }
+.profile-avatar img { width:100%; height:100%; object-fit:cover; }
+.compact .profile .profile-avatar { display:inline-grid; }
+.compact .profile .profile-text { display:none; }
+.profile-preview { display:flex; justify-content:center; padding:12px; }
+.profile-preview .avatar { width:80px; height:80px; font-size:1.5rem; }
+.profile-remove { display:flex; align-items:center; gap:8px; }
+.profile-remove input { width:auto; }
