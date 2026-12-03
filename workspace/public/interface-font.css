@@ -47,14 +47,18 @@ b,
 /* «К выполнению», «В работе», «Готово» */
 .board .lane h2 {
   font-size: 15px;
-  color: #414145;
+  color: var(--ink);
 }
 
 /* Названия задач и дел в списках и карточках */
-.task-title,
+.task-title {
+  font-size: 15px;
+  color: var(--ink);
+}
+
 .task-card > p {
   font-size: 15px;
-  color: #3b3b3f;
+  color: var(--muted);
 }
 
 /* Название месяца в календаре */
@@ -62,5 +66,5 @@ b,
 .mini-heading strong,
 .mini-month > strong {
   font-size: 14px;
-  color: #414145;
+  color: var(--ink);
 }
