@@ -5,9 +5,9 @@ const { publicPushEndpoint }=require('./live-adapters');
 const { installCalendarRoutes }=require('./calendar-routes');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
-const scope = (alias, slot) => `(${alias}.lead_id=$${slot} OR EXISTS (
+const scope = (alias, slot) => `(EXISTS (SELECT 1 FROM staff scope_user WHERE scope_user.id=$${slot} AND scope_user.role='admin') OR ${alias}.lead_id=$${slot} OR EXISTS (
     SELECT 1 FROM matter_member mm WHERE mm.matter_id=${alias}.id AND mm.staff_id=$${slot}))`;
-const manager = (user, matter) => user.role === 'admin' || (user.role === 'lead' && matter.lead_id === user.id);
+const manager = (user, matter) => user.role === 'admin';
 
 function fail(status, message) {
     const error = new Error(message);
@@ -23,6 +23,29 @@ function calendarColor(value) {
     if (value == null || value === '') return null;
     if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) fail(400,'Выберите цвет заливки.');
     return value.toLowerCase();
+}
+
+function decodeUpload(value, maxBytes, errorMessage) {
+    if(typeof value!=='string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) fail(400,'Файл отсутствует или имеет неверный формат.');
+    const content=Buffer.from(value,'base64');
+    if(!content.length || content.length>maxBytes || content.toString('base64')!==value) fail(400,errorMessage);
+    return content;
+}
+
+function messageAttachments(input) {
+    if(input==null) return [];
+    if(!Array.isArray(input) || input.length>10) fail(400,'К одному сообщению можно прикрепить не более 10 файлов.');
+    let total=0;
+    return input.map(file=>{
+        const name=field(file?.name,240);
+        if(/[\\/\x00-\x1f]/.test(name)) fail(400,'Недопустимое имя файла.');
+        const contentType=String(file?.type||'application/octet-stream').toLowerCase();
+        if(!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(contentType)) fail(400,'Не удалось определить тип файла.');
+        const content=decodeUpload(file?.content,10*1024*1024,'Размер одного файла не должен превышать 10 МБ.');
+        total+=content.length;
+        if(total>10*1024*1024) fail(400,'Общий размер вложений не должен превышать 10 МБ.');
+        return {name,contentType,content,size:content.length};
+    });
 }
 
 function deadlineTime(date, value) {
@@ -48,14 +71,14 @@ function createApi(pool, adapters, publicOrigin) {
         Promise.resolve().then(() => handler(req, res)).catch(next));
     const one = async (db, sql, args) => (await db.query(sql, args)).rows[0];
     const list = async (res, sql, args) => res.json((await pool.query(sql, args)).rows);
-    async function matter(db, id, user) {
-        const row = await one(db, 'SELECT m.* FROM matter m WHERE m.id=$1 AND ' + scope('m', 2), [id,user.id]);
+    async function matter(db, id, user, taskAccess = false) {
+        const row = await one(db, 'SELECT m.* FROM matter m WHERE m.id=$1 AND ($3::boolean OR ' + scope('m', 2) + ')', [id,user.id,taskAccess && user.role==='admin']);
         if (!row) fail(404, 'Дело недоступно.');
         return row;
     }
     async function task(db, id, user, lock = false) {
         const row = await one(db, 'SELECT t.*, t.due_on::text AS due_on, m.lead_id FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=$1 AND ' +
-            scope('m', 2) + ' AND (m.lead_id=$2 OR t.owner_id=$2)' + (lock ? ' FOR UPDATE OF t' : ''), [id,user.id]);
+            '($3::boolean OR (' + scope('m', 2) + ' AND t.owner_id=$2))' + (lock ? ' FOR UPDATE OF t' : ''), [id,user.id,user.role==='admin']);
         if (!row) fail(404, 'Задача недоступна.');
         return row;
     }
@@ -73,7 +96,7 @@ function createApi(pool, adapters, publicOrigin) {
     }
     async function insertTask(db, user, m, body) {
         const owner = Number(body.ownerId || user.id);
-        if (owner !== user.id && !manager(user,m)) fail(403,'Назначение доступно руководителю дела.');
+        if (owner !== user.id && !manager(user,m)) fail(403,'Назначение доступно администратору.');
         if(manager(user,m)) await db.query('INSERT INTO matter_member VALUES($1,$2) ON CONFLICT DO NOTHING',[m.id,owner]);
         await eligible(db,m,owner);
         const row = await one(db,`INSERT INTO task(matter_id,owner_id,title,starts_on,due_on,priority,due_time,calendar_color)
@@ -86,13 +109,15 @@ function createApi(pool, adapters, publicOrigin) {
     async function conversation(id,user) {
         const row = await one(pool,`SELECT c.* FROM conversation c LEFT JOIN task t ON c.task_id=t.id
             LEFT JOIN matter m ON m.id=t.matter_id
-            WHERE c.id=$1 AND ((c.kind='task' AND ${scope('m',2)} AND (m.lead_id=$2 OR t.owner_id=$2)) OR (c.kind<>'task' AND EXISTS (
-            SELECT 1 FROM conversation_member cm WHERE cm.conversation_id=c.id AND cm.staff_id=$2)))`,[id,user.id]);
+            WHERE c.id=$1 AND ((c.kind='task' AND ($3::boolean OR (${scope('m',2)} AND t.owner_id=$2))) OR (c.kind<>'task' AND EXISTS (
+            SELECT 1 FROM conversation_member cm WHERE cm.conversation_id=c.id AND cm.staff_id=$2)))`,[id,user.id,user.role==='admin']);
         if (!row) fail(404,'Чат недоступен.');
         return row;
     }
 
-    router.use(express.json({ limit:'7mb' }));
+    const parseJson=express.json({limit:'7mb'});
+    const parseChatJson=express.json({limit:'14mb'});
+    router.use((req,res,next)=>(req.method==='POST'&&/^\/conversations\/\d+\/messages$/.test(req.path)?parseChatJson:parseJson)(req,res,next));
     router.use((req,res,next) => {
         res.set('Cache-Control','no-store');
         if (!['GET','HEAD','OPTIONS'].includes(req.method) && req.headers.origin &&
@@ -107,11 +132,11 @@ function createApi(pool, adapters, publicOrigin) {
         if(!['lawyer','assistant'].includes(role) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400,'Проверьте почту и роль.');
         if(password.length<8) fail(400,'Пароль должен содержать не менее 8 символов.');
         if(await one(pool,'SELECT id FROM staff WHERE email=$1',[email])) fail(409,'Аккаунт с такой почтой уже существует.');
-        if(!await one(pool,"SELECT id FROM staff WHERE role='lead'")) fail(503,'Руководитель ещё не настроен.');
+        if(!await one(pool,"SELECT id FROM staff WHERE role='admin'")) fail(503,'Администратор ещё не настроен.');
         const row=await one(pool,`INSERT INTO registration_request(email,name,password,role) VALUES($1,$2,$3,$4)
             ON CONFLICT(email) DO NOTHING RETURNING id`,[email,name,hash(password),role]);
         if(!row) fail(409,'Заявка с этой почтой уже существует. Проверьте её статус при входе.');
-        res.status(202).json({message:'Заявка отправлена руководителю. Дождитесь подтверждения.'});
+        res.status(202).json({message:'Заявка отправлена администратору. Пока она на рассмотрении, войти нельзя.'});
     });
     add('post','/sessions',async (req,res) => {
         const email = field(req.body.email).toLowerCase();
@@ -120,8 +145,8 @@ function createApi(pool, adapters, publicOrigin) {
         if(!user) {
             const request=await one(pool,'SELECT password,status FROM registration_request WHERE email=$1',[email]);
             if(request && verify(password,request.password)) {
-                if(request.status==='pending') fail(403,'Ваша заявка ожидает подтверждения руководителя.');
-                if(request.status==='rejected') fail(403,'Руководитель отклонил вашу регистрацию.');
+                if(request.status==='pending') fail(403,'Ваша заявка ожидает подтверждения администратора.');
+                if(request.status==='rejected') fail(403,'Администратор отклонил вашу регистрацию.');
             }
         }
         if (!user || !verify(password,user.password)) fail(401,'Неверная почта или пароль.');
@@ -147,9 +172,9 @@ function createApi(pool, adapters, publicOrigin) {
     add('get','/me',(req,res)=>res.json({...req.user, integrations:Object.fromEntries(Object.entries(adapters).map(([key,value])=>[key,value?(value.mode||'stub'):'off']))}));
     const profileAttempts = new Map();
     add('get','/me/avatar',async(req,res)=>{
-        const row=await one(pool,'SELECT avatar FROM staff WHERE id=$1',[req.user.id]);
-        if(!row?.avatar) return res.sendStatus(404);
-        res.type('image/png').send(row.avatar);
+        const row=await one(pool,'SELECT avatar,avatar_type FROM staff WHERE id=$1',[req.user.id]);
+        if(!row?.avatar || !['image/jpeg','image/png','image/webp'].includes(row.avatar_type)) return res.sendStatus(404);
+        res.set('Content-Type',row.avatar_type).set('X-Content-Type-Options','nosniff').send(row.avatar);
     });
     add('patch','/me',async(req,res)=>{
         const body=req.body;
@@ -179,15 +204,42 @@ function createApi(pool, adapters, publicOrigin) {
                     profileAttempts.delete(req.user.id);
                 }
                 await db.query('UPDATE staff SET name=$1,email=$2,password=$3 WHERE id=$4',[name,email,newPassword?hash(newPassword):row.password,req.user.id]);
-                if(avatar!==undefined) await db.query('UPDATE staff SET avatar=$1 WHERE id=$2',[avatar,req.user.id]);
+                if(avatar!==undefined) await db.query('UPDATE staff SET avatar=$1,avatar_type=$2 WHERE id=$3',[avatar,avatar===null?null:'image/png',req.user.id]);
                 if(sensitive) await db.query('DELETE FROM session WHERE staff_id=$1 AND token<>$2',[req.user.id,req.sessionToken]);
             });
         } catch(error) {if(error.code==='23505') fail(409,'Эта почта уже используется.');throw error;}
         res.sendStatus(204);
     });
-    add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills FROM staff ORDER BY name'));
+    add('get','/staff',(req,res)=>list(res,'SELECT id,name,role,skills,avatar IS NOT NULL AS has_avatar FROM staff ORDER BY name'));
+    add('get','/staff/:id/profile',async(req,res)=>{
+        const person=await one(pool,'SELECT id,name,role,skills,avatar IS NOT NULL AS has_avatar FROM staff WHERE id=$1',[req.params.id]);
+        if(!person) fail(404,'Сотрудник не найден.');
+        const matters=(await pool.query(`SELECT m.id,m.title,c.name AS client_name,
+            CASE WHEN m.lead_id=$1 THEN 'Ответственный за дело' ELSE 'Участник команды' END AS relation
+            FROM matter m JOIN client c ON c.id=m.client_id
+            WHERE (m.lead_id=$1 OR EXISTS(SELECT 1 FROM matter_member target WHERE target.matter_id=m.id AND target.staff_id=$1))
+              AND ($2::boolean OR m.lead_id=$3 OR EXISTS(SELECT 1 FROM matter_member viewer WHERE viewer.matter_id=m.id AND viewer.staff_id=$3))
+            ORDER BY m.title`,[person.id,req.user.role==='admin',req.user.id])).rows;
+        res.json({...person,matters});
+    });
+    add('get','/staff/:id/avatar',async(req,res)=>{
+        const row=await one(pool,'SELECT avatar,avatar_type FROM staff WHERE id=$1',[req.params.id]);
+        if(!row?.avatar || !['image/jpeg','image/png','image/webp'].includes(row.avatar_type)) fail(404,'Фотография не найдена.');
+        res.set('Content-Type',row.avatar_type).set('X-Content-Type-Options','nosniff').send(row.avatar);
+    });
+    add('put','/staff/me/avatar',async(req,res)=>{
+        const type=String(req.body.type||'').toLowerCase();
+        if(!['image/jpeg','image/png','image/webp'].includes(type)) fail(400,'Фото должно быть в формате JPG, PNG или WebP.');
+        const content=decodeUpload(req.body.content,2*1024*1024,'Размер фото не должен превышать 2 МБ.');
+        const detected = content.subarray(0,8).toString('hex')==='89504e470d0a1a0a' ? 'image/png' :
+            content.subarray(0,3).toString('hex')==='ffd8ff' ? 'image/jpeg' :
+            content.toString('ascii',0,4)==='RIFF' && content.toString('ascii',8,12)==='WEBP' ? 'image/webp' : null;
+        if(detected!==type) fail(400,'Формат фотографии не соответствует содержимому.');
+        await pool.query('UPDATE staff SET avatar=$2,avatar_type=$3 WHERE id=$1',[req.user.id,content,type]);
+        res.sendStatus(204);
+    });
     add('patch','/registration/:id',async(req,res)=>{
-        if(req.user.role!=='lead') fail(403,'Решение принимает руководитель.');
+        if(req.user.role!=='admin') fail(403,'Решение принимает администратор.');
         const status=req.body.status;
         if(!['approved','rejected'].includes(status)) fail(400,'Некорректное решение.');
         await transaction(pool,async db=>{
@@ -198,22 +250,22 @@ function createApi(pool, adapters, publicOrigin) {
         });
         res.sendStatus(204);
     });
-    add('get','/clients',(req,res)=>list(res,`SELECT c.* FROM client c WHERE $2 OR EXISTS (
+    add('get','/clients',(req,res)=>list(res,`SELECT c.id,c.name,CASE WHEN $2 OR EXISTS (SELECT 1 FROM matter m WHERE m.client_id=c.id AND ${scope('m',1)}) THEN c.category ELSE '' END AS category,CASE WHEN $2 OR EXISTS (SELECT 1 FROM matter m WHERE m.client_id=c.id AND ${scope('m',1)}) THEN c.contact ELSE '' END AS contact FROM client c WHERE $2 OR $3 OR EXISTS (
         SELECT 1 FROM matter m WHERE m.client_id=c.id AND ${scope('m',1)}) ORDER BY c.name`,
-    [req.user.id,['lead','admin'].includes(req.user.role)]));
+    [req.user.id,req.user.role==='admin',req.user.role==='lawyer']));
     add('post','/clients',async(req,res)=>{
-        if (!['lead','admin'].includes(req.user.role)) fail(403,'Нет доступа к созданию клиента.');
+        if (req.user.role!=='admin') fail(403,'Нет доступа к созданию клиента.');
         res.status(201).json(await one(pool,'INSERT INTO client(name,category,contact) VALUES($1,$2,$3) RETURNING *',
             [field(req.body.name),String(req.body.category||'').slice(0,200),String(req.body.contact||'').slice(0,500)]));
     });
     add('get','/matters',(req,res)=>list(res,`SELECT m.*,c.name AS client_name,s.name AS lead_name, (SELECT string_agg(DISTINCT worker.name, ', ' ORDER BY worker.name) FROM staff worker JOIN matter_member mm ON mm.staff_id=worker.id WHERE mm.matter_id=m.id AND worker.role IN ('lawyer','assistant')) AS responsible_names
         FROM matter m JOIN client c ON c.id=m.client_id JOIN staff s ON s.id=m.lead_id
-        WHERE ${scope('m',1)} ORDER BY m.id`,[req.user.id]));
+        WHERE ($2::boolean OR ${scope('m',1)}) ORDER BY m.id`,[req.user.id,req.user.role==='admin' && req.query.tasks==='1']));
     add('post','/matters',async(req,res)=>{
-        if (!['lead','admin'].includes(req.user.role)) fail(403,'Нет доступа к созданию дела.');
+        if (!['admin','lawyer'].includes(req.user.role)) fail(403,'Нет доступа к созданию дела.');
         const row = await transaction(pool,async db=>{
-            const leadId = req.user.role === 'lead' ? req.user.id : Number(req.body.leadId);
-            if (!await one(db,"SELECT id FROM staff WHERE id=$1 AND role='lead'",[leadId])) fail(400,'Выберите руководителя.');
+            const leadId = req.user.id;
+            if (!await one(db,'SELECT id FROM client WHERE id=$1',[req.body.clientId])) fail(400,'Выберите клиента.');
             const m=await one(db,'INSERT INTO matter(client_id,lead_id,title,description) VALUES($1,$2,$3,$4) RETURNING *',
                 [req.body.clientId,leadId,field(req.body.title),String(req.body.description||'').slice(0,4000)]);
             for (const id of new Set([req.user.id,leadId])) await db.query('INSERT INTO matter_member VALUES($1,$2)',[m.id,id]);
@@ -222,7 +274,7 @@ function createApi(pool, adapters, publicOrigin) {
         res.status(201).json(row);
     });
     add('get','/matters/:id/team',async(req,res)=>{
-        const m=await matter(pool,req.params.id,req.user);
+        const m=await matter(pool,req.params.id,req.user,req.query.tasks==='1');
         await list(res,`SELECT s.id,s.name,s.role,s.skills,
             (SELECT count(*) FROM task t WHERE t.owner_id=s.id AND t.status<>'done' AND t.matter_id=$1)::int AS load
             FROM staff s WHERE s.id=$2 OR EXISTS(SELECT 1 FROM matter_member mm WHERE mm.matter_id=$1 AND mm.staff_id=s.id)
@@ -237,9 +289,9 @@ function createApi(pool, adapters, publicOrigin) {
     add('get','/tasks',(req,res)=>list(res,`SELECT t.*,t.starts_on::text AS starts_on,t.due_on::text AS due_on,
         m.title AS matter_title,c.name AS client_name,s.name AS owner_name,m.lead_id
         FROM task t JOIN matter m ON m.id=t.matter_id JOIN client c ON c.id=m.client_id JOIN staff s ON s.id=t.owner_id
-        WHERE ${scope('m',1)} AND (m.lead_id=$1 OR t.owner_id=$1) ORDER BY t.id`,[req.user.id]));
+        WHERE ($2::boolean OR (${scope('m',1)} AND t.owner_id=$1)) ORDER BY t.id`,[req.user.id,req.user.role==='admin']));
     add('post','/tasks',async(req,res)=>{
-        const row=await transaction(pool,async db=>insertTask(db,req.user,await matter(db,req.body.matterId,req.user),req.body));
+        const row=await transaction(pool,async db=>insertTask(db,req.user,await matter(db,req.body.matterId,req.user,true),req.body));
         res.status(201).json(row);
     });
     add('patch','/tasks/:id',async(req,res)=>{
@@ -248,7 +300,7 @@ function createApi(pool, adapters, publicOrigin) {
             if (old.version !== req.body.version) fail(409,'Задача обновилась. Обновите страницу.');
             const owner=Number(req.body.ownerId ?? old.owner_id);
             if (!manager(req.user,old) && (old.owner_id !== req.user.id || owner !== old.owner_id)) fail(403,'Нет доступа к изменению задачи.');
-            const m=await matter(db,old.matter_id,req.user);
+            const m=await matter(db,old.matter_id,req.user,true);
             if(manager(req.user,m)) await db.query('INSERT INTO matter_member VALUES($1,$2) ON CONFLICT DO NOTHING',[m.id,owner]);
             await eligible(db,m,owner);
             const date=Object.hasOwn(req.body,'dueOn') ? req.body.dueOn || null : old.due_on;
@@ -267,8 +319,8 @@ function createApi(pool, adapters, publicOrigin) {
     add('post','/tasks/:id/auto-assign',async(req,res)=>{
         const row=await transaction(pool,async db=>{
             const current=await task(db,req.params.id,req.user,true);
-            const m=await matter(db,current.matter_id,req.user);
-            if(!manager(req.user,m)) fail(403,'Назначение доступно руководителю.');
+            const m=await matter(db,current.matter_id,req.user,true);
+            if(!manager(req.user,m)) fail(403,'Назначение доступно администратору.');
             if(current.version!==req.body.version) fail(409,'Задача обновилась. Обновите страницу.');
             if(current.status==='done') fail(400,'Завершённая задача не назначается.');
             const candidate=await one(db,`SELECT s.id,s.name,
@@ -336,7 +388,7 @@ function createApi(pool, adapters, publicOrigin) {
         const row=await one(pool,'SELECT * FROM calendar_event WHERE id=$1',[req.params.id]);
         if(!row) fail(404,'Событие недоступно.');
         const m=await matter(pool,row.matter_id,req.user);
-        if(!manager(req.user,m) && row.created_by!==req.user.id) fail(403,'Изменить событие может автор или руководитель.');
+        if(!manager(req.user,m) && row.created_by!==req.user.id) fail(403,'Изменить событие может автор или администратор.');
         if(method==='delete') {
             await pool.query('DELETE FROM calendar_event WHERE id=$1',[row.id]);
             return res.sendStatus(204);
@@ -346,8 +398,9 @@ function createApi(pool, adapters, publicOrigin) {
     });
     add('get','/conversations',(req,res)=>list(res,`SELECT c.*, (SELECT count(*) FROM message x
         WHERE x.conversation_id=c.id AND x.id>cm.last_read AND x.staff_id IS DISTINCT FROM $1)::int AS unread
+        , (SELECT count(*) FROM conversation_member members WHERE members.conversation_id=c.id)::int AS member_count
         FROM conversation c JOIN conversation_member cm ON cm.conversation_id=c.id
-        WHERE cm.staff_id=$1 AND (c.kind<>'task' OR EXISTS(SELECT 1 FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=c.task_id AND (t.owner_id=$1 OR m.lead_id=$1))) ORDER BY c.id DESC`,[req.user.id]));
+        WHERE cm.staff_id=$1 AND (c.kind<>'task' OR EXISTS(SELECT 1 FROM staff s WHERE s.id=$1 AND s.role='admin') OR EXISTS(SELECT 1 FROM task t JOIN matter m ON m.id=t.matter_id WHERE t.id=c.task_id AND t.owner_id=$1)) ORDER BY c.id DESC`,[req.user.id]));
     add('post','/conversations',async(req,res)=>{
         const row=await transaction(pool,async db=>{
             const {kind}=req.body;
@@ -355,33 +408,116 @@ function createApi(pool, adapters, publicOrigin) {
             if(!['direct','group','assistant'].includes(kind) || (kind==='direct' && ids.length!==1) ||
                 (kind==='group' && (ids.length<1 || ids.length>30)) || (kind==='assistant' && ids.length)) fail(400,'Проверьте тип и участников чата.');
             if(kind==='assistant' && !adapters.ai) fail(503,'Помощник отключён.');
-            const peer=kind==='direct'?await one(db,'SELECT name FROM staff WHERE id=$1',ids):null;
-            if(kind==='direct' && !peer) fail(400,'Участник не найден.');
+            if(ids.some(id=>!Number.isSafeInteger(id)||id<1)) fail(400,'Проверьте список участников.');
+            const people=ids.length?(await db.query('SELECT id,name FROM staff WHERE id=ANY($1::int[])',[ids])).rows:[];
+            if(people.length!==ids.length) fail(400,'Один или несколько участников не найдены.');
+            const peer=kind==='direct'?people[0]:null;
             const key=kind==='direct'?[req.user.id,...ids].sort((a,b)=>a-b).join(':'):kind==='assistant'?'ai:'+req.user.id:null;
+            const title=kind==='assistant'?'ИИ-помощник':kind==='direct'?peer.name:(String(req.body.title||'').trim().slice(0,120)||people.map(person=>person.name).join(', '));
             const c=await one(db,`INSERT INTO conversation(title,kind,direct_key) VALUES($1,$2,$3)
                 ON CONFLICT(direct_key) DO UPDATE SET direct_key=EXCLUDED.direct_key RETURNING *`,
-            [kind==='assistant'?'ИИ-помощник':peer?.name || field(req.body.title),kind,key]);
+            [title,kind,key]);
             for(const id of [req.user.id,...ids]) await db.query('INSERT INTO conversation_member(conversation_id,staff_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[c.id,id]);
             return c;
         });
         res.status(201).json(row);
     });
+    add('get','/conversations/:id',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const members=(await pool.query(`SELECT s.id,s.name,s.role,s.avatar IS NOT NULL AS has_avatar
+            FROM staff s JOIN conversation_member cm ON cm.staff_id=s.id WHERE cm.conversation_id=$1 ORDER BY s.name`,[c.id])).rows;
+        res.json({...c,members});
+    });
     add('get','/conversations/:id/messages',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        await list(res,`SELECT * FROM (SELECT x.*,s.name FROM message x LEFT JOIN staff s ON s.id=x.staff_id
-            WHERE conversation_id=$1 AND ($2::bigint IS NULL OR x.id<$2) ORDER BY x.id DESC LIMIT 100) recent ORDER BY id`,
-        [c.id,req.query.before || null]);
+        await list(res,`SELECT recent.*,s.name,COALESCE((SELECT json_agg(json_build_object(
+            'id',a.id,'name',a.name,'type',a.content_type,'size',a.size) ORDER BY a.id)
+            FROM message_attachment a WHERE a.message_id=recent.id),'[]'::json) AS attachments
+            FROM (SELECT x.* FROM message x WHERE x.conversation_id=$1 AND ($2::bigint IS NULL OR x.id<$2)
+            AND NOT EXISTS (SELECT 1 FROM message_hidden_for hidden WHERE hidden.message_id=x.id AND hidden.staff_id=$3)
+            ORDER BY x.id DESC LIMIT 100) recent LEFT JOIN staff s ON s.id=recent.staff_id ORDER BY recent.id`,
+        [c.id,req.query.before || null,req.user.id]);
+    });
+    add('get','/conversations/:id/messages/:messageId/readers',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        if(c.kind!=='group') fail(400,'Отметки о прочтении доступны в групповых чатах.');
+        const message=await one(pool,'SELECT id,staff_id FROM message WHERE id=$1 AND conversation_id=$2',[req.params.messageId,c.id]);
+        if(!message) fail(404,'Сообщение не найдено.');
+        const readers=(await pool.query(`SELECT s.id,s.name,s.avatar IS NOT NULL AS has_avatar,r.read_at
+            FROM message_read_receipt r JOIN staff s ON s.id=r.staff_id
+            JOIN conversation_member cm ON cm.staff_id=s.id AND cm.conversation_id=$2
+            WHERE r.message_id=$1 AND r.staff_id<>COALESCE($3,0) ORDER BY r.read_at,s.name`,
+        [message.id,c.id,message.staff_id])).rows;
+        res.json(readers);
+    });
+    add('patch','/conversations/:id/messages/:messageId',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const body=field(req.body.body,4000);
+        const row=await one(pool,`UPDATE message SET body=$3,edited_at=now()
+            WHERE id=$1 AND conversation_id=$2 AND staff_id=$4 AND deleted_at IS NULL RETURNING *`,
+        [req.params.messageId,c.id,body,req.user.id]);
+        if(!row) fail(403,'Можно редактировать только своё сообщение.');
+        res.json(row);
+    });
+    add('delete','/conversations/:id/messages/:messageId',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const scope=req.body?.scope;
+        if(!['self','everyone'].includes(scope)) fail(400,'Выберите, где удалить сообщение.');
+        await transaction(pool,async db=>{
+            const message=await one(db,'SELECT id,staff_id FROM message WHERE id=$1 AND conversation_id=$2',
+                [req.params.messageId,c.id]);
+            if(!message) fail(404,'Сообщение не найдено.');
+            if(scope==='everyone') {
+                if(Number(message.staff_id)!==req.user.id) fail(403,'У всех можно удалить только своё сообщение.');
+                await db.query('DELETE FROM message_attachment WHERE message_id=$1',[message.id]);
+                await db.query('UPDATE message SET body=$2,deleted_at=now() WHERE id=$1',[message.id,'']);
+            } else {
+                await db.query('INSERT INTO message_hidden_for(message_id,staff_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
+                    [message.id,req.user.id]);
+            }
+        });
+        res.sendStatus(204);
+    });
+    add('get','/conversations/:id/attachments/:attachmentId/content',async(req,res)=>{
+        const c=await conversation(req.params.id,req.user);
+        const row=await one(pool,`SELECT a.* FROM message_attachment a JOIN message m ON m.id=a.message_id
+            WHERE a.id=$1 AND m.conversation_id=$2`,[req.params.attachmentId,c.id]);
+        if(!row) fail(404,'Вложение не найдено.');
+        const inline=/^(image\/(jpeg|png|gif|webp)|audio\/(mpeg|mp4|ogg|wav|webm)|video\/(mp4|webm|quicktime))$/.test(row.content_type);
+        res.set('Content-Type',inline?row.content_type:'application/octet-stream')
+            .set('X-Content-Type-Options','nosniff')
+            .set('Content-Disposition',(inline?'inline':'attachment')+'; filename="'+encodeURIComponent(row.name)+'"')
+            .send(row.content);
     });
     add('put','/conversations/:id/read',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        await pool.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,COALESCE(
-            (SELECT id FROM message WHERE id=$3 AND conversation_id=$1),0))
-            WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,req.body.messageId]);
+        if(c.kind==='group') {
+            await transaction(pool,async db=>{
+                const member=await one(db,'SELECT last_read FROM conversation_member WHERE conversation_id=$1 AND staff_id=$2 FOR UPDATE',[c.id,req.user.id]);
+                const target=await one(db,'SELECT id FROM message WHERE id=$1 AND conversation_id=$2',[req.body.messageId,c.id]);
+                if(!member||!target) return;
+                await db.query(`INSERT INTO message_read_receipt(message_id,staff_id)
+                    SELECT m.id,$2 FROM message m WHERE m.conversation_id=$1 AND m.id>$3 AND m.id<=$4
+                    AND m.staff_id IS DISTINCT FROM $2 ON CONFLICT(message_id,staff_id) DO NOTHING`,
+                [c.id,req.user.id,member.last_read,target.id]);
+                await db.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,$3)
+                    WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,target.id]);
+            });
+        } else {
+            await pool.query(`UPDATE conversation_member SET last_read=GREATEST(last_read,COALESCE(
+                (SELECT id FROM message WHERE id=$3 AND conversation_id=$1),0))
+                WHERE conversation_id=$1 AND staff_id=$2`,[c.id,req.user.id,req.body.messageId]);
+        }
         res.sendStatus(204);
     });
     add('post','/conversations/:id/messages',async(req,res)=>{
         const c=await conversation(req.params.id,req.user);
-        const body=field(req.body.body,4000);
+        const attachments=messageAttachments(req.body.attachments);
+        if(attachments.length && ['assistant','task'].includes(c.kind)) fail(400,'Вложения доступны в личных и групповых чатах.');
+        const body=typeof req.body.body==='string'?req.body.body.trim():'';
+        if(!body && !attachments.length) fail(400,'Напишите сообщение или прикрепите файл.');
+        if(body.length>4000) fail(400,'Сообщение должно быть не длиннее 4000 символов.');
+        if(c.kind==='assistant' && !body) fail(400,'Для ИИ-чата напишите сообщение текстом.');
         let reply=null;
         if(c.kind==='assistant'&&adapters.ai) {
             limitAssistantRequests(req.user.id);
@@ -394,8 +530,11 @@ function createApi(pool, adapters, publicOrigin) {
             reply=generated.trim();
         }
         const row=await transaction(pool,async db=>{
-            const message=await one(db,'INSERT INTO message(conversation_id,staff_id,body,reply_to) VALUES($1,$2,$3,$4) RETURNING *',
-                [c.id,req.user.id,body,req.body.replyTo || null]);
+            const replyQuote=typeof req.body.replyQuote==='string'?req.body.replyQuote.trim().slice(0,1000):null;
+            const message=await one(db,'INSERT INTO message(conversation_id,staff_id,body,reply_to,reply_quote) VALUES($1,$2,$3,$4,$5) RETURNING *',
+                [c.id,req.user.id,body,req.body.replyTo || null,replyQuote||null]);
+            for(const file of attachments) await db.query(`INSERT INTO message_attachment(message_id,name,content_type,size,content)
+                VALUES($1,$2,$3,$4,$5)`,[message.id,file.name,file.contentType,file.size,file.content]);
             if(reply) await db.query('INSERT INTO message(conversation_id,body,reply_to) VALUES($1,$2,$3)',[c.id,reply,message.id]);
             return message;
         });
@@ -412,7 +551,7 @@ function createApi(pool, adapters, publicOrigin) {
         const folder=await one(pool,'SELECT * FROM folder WHERE id=$1',[req.params.id]);
         if(!folder) fail(404,'Папка недоступна.');
         const m=await matter(pool,folder.matter_id,req.user);
-        if(!manager(req.user,m)) fail(403,'Настройка доступна руководителю.');
+        if(!manager(req.user,m)) fail(403,'Настройка доступна администратору.');
         if(typeof req.body.enabled!=='boolean') fail(400,'Укажите состояние синхронизации.');
         await transaction(pool,async db=>{
             await db.query('UPDATE folder SET drive_enabled=$2 WHERE id=$1',[folder.id,req.body.enabled]);
@@ -519,7 +658,7 @@ function createApi(pool, adapters, publicOrigin) {
             const artifact=await one(db,"SELECT * FROM ai_artifact WHERE id=$1 AND kind='tasks' FOR UPDATE",[req.params.id]);
             if(!artifact) fail(404,'Предложение недоступно.');
             const m=await matter(db,artifact.matter_id,req.user);
-            if(!manager(req.user,m)) fail(403,'Применение доступно руководителю.');
+            if(!manager(req.user,m)) fail(403,'Применение доступно администратору.');
             if(artifact.applied_task_id) return {id:artifact.applied_task_id};
             const created=await insertTask(db,req.user,m,{title:artifact.output.title,ownerId:req.body.ownerId});
             await db.query('UPDATE ai_artifact SET applied_task_id=$2 WHERE id=$1',[artifact.id,created.id]);
@@ -554,10 +693,10 @@ function createApi(pool, adapters, publicOrigin) {
         res.sendStatus(204);
     });
     add('get','/notifications',async(req,res)=>{
-        const {rows}=await pool.query(`SELECT n.*,t.title FROM notification n JOIN task t ON t.id=n.task_id
-        JOIN matter m ON m.id=t.matter_id WHERE n.staff_id=$1 AND ${scope('m',1)}
-        AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision)) ORDER BY n.id DESC LIMIT 100`,[req.user.id]);
-        if(req.user.role==='lead') {
+        const {rows}=await pool.query(`SELECT n.*,t.title,owner.name AS owner_name FROM notification n JOIN task t ON t.id=n.task_id
+        JOIN staff owner ON owner.id=t.owner_id JOIN matter m ON m.id=t.matter_id WHERE n.staff_id=$1 AND ${scope('m',1)}
+        AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision AND (n.kind<>'due' OR NOT EXISTS (SELECT 1 FROM notification later WHERE later.staff_id=n.staff_id AND later.task_id=n.task_id AND later.revision=n.revision AND later.kind='overdue')))) ORDER BY n.id DESC LIMIT 100`,[req.user.id]);
+        if(req.user.role==='admin') {
             const requests=await pool.query("SELECT id,name,email,role,status,created_at,decided_at AS read_at,'registration' AS kind FROM registration_request ORDER BY id DESC");
             rows.unshift(...requests.rows);
         }

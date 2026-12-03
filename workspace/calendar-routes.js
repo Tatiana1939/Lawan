@@ -7,13 +7,13 @@ function installCalendarRoutes({add,pool,calendar,matter,field,fail,one,list}) {
     }
     async function leadMatter(id,user) {
         const row=await matter(pool,id,user);
-        if(row.lead_id!==user.id) fail(403,'Подключить календарь может руководитель дела.');
+        if(user.role!=='admin') fail(403,'Подключить календарь может администратор.');
         return row;
     }
     async function owned(id,user) {
         available();
         const row=await one(pool,`SELECT c.* FROM calendar_connection c JOIN matter m ON m.id=c.matter_id
-            WHERE c.id=$1 AND c.staff_id=$2 AND m.lead_id=$2 AND c.mode=$3`,[id,user.id,calendar.mode]);
+            WHERE c.id=$1 AND c.staff_id=$2 AND EXISTS(SELECT 1 FROM staff s WHERE s.id=$2 AND s.role='admin') AND c.mode=$3`,[id,user.id,calendar.mode]);
         if(!row) fail(404,'Подключение календаря недоступно.');
         return row;
     }
@@ -21,7 +21,7 @@ function installCalendarRoutes({add,pool,calendar,matter,field,fail,one,list}) {
         if(!calendar) return res.json([]);
         await list(res,`SELECT c.id,c.matter_id,c.mode,c.synced_at,m.title
             FROM calendar_connection c JOIN matter m ON m.id=c.matter_id
-            WHERE c.staff_id=$1 AND m.lead_id=$1 AND c.mode=$2 ORDER BY id`,[req.user.id,calendar.mode]);
+            WHERE c.staff_id=$1 AND EXISTS(SELECT 1 FROM staff s WHERE s.id=$1 AND s.role='admin') AND c.mode=$2 ORDER BY id`,[req.user.id,calendar.mode]);
     });
     add('post','/calendar/connections',async(req,res)=>{
         available();

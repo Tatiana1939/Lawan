@@ -136,7 +136,7 @@ function createCalendarProvider(env=process.env) {
 async function syncCalendar(pool,provider,connectionId,staffId,resolutions={}) {
     return transaction(pool,async db=>{
         const {rows:[conn]}=await db.query(`SELECT c.* FROM calendar_connection c JOIN matter m ON m.id=c.matter_id
-            WHERE c.id=$1 AND c.staff_id=$2 AND m.lead_id=$2 AND c.mode=$3 FOR UPDATE OF c`,
+            WHERE c.id=$1 AND c.staff_id=$2 AND EXISTS(SELECT 1 FROM staff s WHERE s.id=$2 AND s.role='admin') AND c.mode=$3 FOR UPDATE OF c`,
         [connectionId,staffId,provider.mode]);
         if(!conn) return null;
         const access=await provider.access(conn);

@@ -48,17 +48,18 @@ function createAdapters(env = process.env) {
 
 async function scanDeadlines(db, adapters) {
     await db.query(`INSERT INTO notification(staff_id,task_id,kind,revision)
-        SELECT CASE WHEN due_on < CURRENT_DATE THEN m.lead_id ELSE t.owner_id END,t.id,
-            CASE WHEN due_on < CURRENT_DATE THEN 'overdue' ELSE 'due' END,t.schedule_revision
-        FROM task t JOIN matter m ON m.id=t.matter_id
-        WHERE t.status <> 'done' AND t.due_on <= CURRENT_DATE + 1
+        SELECT recipient.id,t.id,
+            CASE WHEN (t.due_on + COALESCE(t.due_time,time '23:59:59')) < LOCALTIMESTAMP THEN 'overdue' ELSE 'due' END,t.schedule_revision
+        FROM task t JOIN staff recipient ON recipient.id=t.owner_id OR recipient.role='admin'
+        WHERE t.status <> 'done' AND t.due_on IS NOT NULL
+          AND (t.due_on + COALESCE(t.due_time,time '23:59:59')) <= LOCALTIMESTAMP + interval '24 hours'
         ON CONFLICT DO NOTHING`);
     for (const channel of ['email', 'push']) {
         if (!adapters[channel]) continue;
         const { rows } = await db.query(`SELECT n.id FROM notification n JOIN notification_preference p ON p.staff_id=n.staff_id
             JOIN task t ON t.id=n.task_id
             WHERE CASE WHEN $1='email' THEN p.email ELSE p.push END
-            AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision))
+            AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision AND (n.kind<>'due' OR NOT EXISTS (SELECT 1 FROM notification later WHERE later.staff_id=n.staff_id AND later.task_id=n.task_id AND later.revision=n.revision AND later.kind='overdue'))))
             AND NOT EXISTS (SELECT 1 FROM delivery_retry r WHERE r.notification_id=n.id AND r.channel=$1 AND r.available_at>now())
             AND NOT EXISTS (SELECT 1 FROM integration_delivery d WHERE d.notification_id=n.id AND d.channel=$1)
             ORDER BY n.id LIMIT 100`, [channel]);
@@ -67,7 +68,7 @@ async function scanDeadlines(db, adapters) {
                 const {rows:[active]}=await tx.query(`SELECT n.id FROM notification n JOIN notification_preference p ON p.staff_id=n.staff_id
                     JOIN task t ON t.id=n.task_id WHERE n.id=$2
                     AND CASE WHEN $1='email' THEN p.email ELSE p.push END
-                    AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision))
+                    AND (n.kind='assigned' OR (t.status<>'done' AND n.revision=t.schedule_revision AND (n.kind<>'due' OR NOT EXISTS (SELECT 1 FROM notification later WHERE later.staff_id=n.staff_id AND later.task_id=n.task_id AND later.revision=n.revision AND later.kind='overdue'))))
                     AND NOT EXISTS (SELECT 1 FROM integration_delivery d WHERE d.notification_id=n.id AND d.channel=$1)
                     FOR UPDATE OF n SKIP LOCKED`,[channel,notification.id]);
                 if(!active) return;
